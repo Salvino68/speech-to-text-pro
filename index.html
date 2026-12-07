@@ -511,6 +511,190 @@ body {
   padding: 32px 20px;
 }
 
+/* ═══════ HERMES BRIDGE ═══════ */
+.hermes-bridge {
+  margin: 28px 0;
+  padding: 22px;
+  background: linear-gradient(145deg, #0f0f1a 0%, #12121a 100%);
+  border: 1px solid #2a1f4a;
+  border-radius: 16px;
+}
+
+.hermes-title {
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-style: italic;
+  font-size: 20px;
+  margin-bottom: 4px;
+  color: #a78bfa;
+}
+
+.hermes-sub {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  color: var(--text-muted);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  margin-bottom: 16px;
+}
+
+.hermes-url-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+  align-items: center;
+}
+
+.hermes-url-input {
+  flex: 1;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid #2a1f4a;
+  color: var(--text);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.2s;
+}
+
+.hermes-url-input:focus { border-color: #a78bfa; }
+.hermes-url-input::placeholder { color: var(--text-muted); }
+
+.hermes-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+  transition: background 0.3s;
+}
+.hermes-dot.online  { background: var(--success); box-shadow: 0 0 6px rgba(94,184,142,0.6); }
+.hermes-dot.offline { background: var(--danger); }
+.hermes-dot.checking { background: var(--warning); animation: mic-pulse 1s ease-in-out infinite; }
+
+.hermes-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.btn.hermes {
+  background: rgba(167,139,250,0.08);
+  border-color: #4a3a7a;
+  color: #a78bfa;
+}
+.btn.hermes:hover:not(:disabled) {
+  background: rgba(167,139,250,0.18);
+  border-color: #a78bfa;
+  color: #c4b5fd;
+  transform: translateY(-1px);
+}
+.btn.hermes.active-hermes {
+  background: linear-gradient(135deg, #4a3a7a, #7c3aed);
+  border-color: #a78bfa;
+  color: #fff;
+}
+
+.hermes-log {
+  margin-top: 12px;
+  padding: 10px 13px;
+  background: rgba(0,0,0,0.3);
+  border: 1px solid #1a1a2e;
+  border-radius: 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  color: #a78bfa;
+  letter-spacing: 0.06em;
+  min-height: 22px;
+  text-align: center;
+}
+
+/* ═══════ REMOTE CONTROL / KEYBOARD SHORTCUTS ═══════ */
+.remote-control {
+  margin: 28px 0;
+  padding: 22px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+}
+
+.remote-control-title {
+  font-family: 'Instrument Serif', Georgia, serif;
+  font-style: italic;
+  font-size: 20px;
+  margin-bottom: 6px;
+  color: var(--text);
+}
+
+.remote-control-sub {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  color: var(--text-muted);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  margin-bottom: 18px;
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.shortcut-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  transition: border-color 0.2s;
+}
+
+.shortcut-item.active-shortcut {
+  border-color: var(--accent-dim);
+  background: rgba(201,169,110,0.04);
+}
+
+.shortcut-key {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(201,169,110,0.1);
+  border: 1px solid var(--accent-dim);
+  border-radius: 5px;
+  padding: 3px 7px;
+  white-space: nowrap;
+  letter-spacing: 0.05em;
+  min-width: 44px;
+  text-align: center;
+}
+
+.shortcut-desc {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  color: var(--text-dim);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.remote-status {
+  margin-top: 14px;
+  padding: 9px 13px;
+  background: rgba(123,163,217,0.05);
+  border: 1px solid rgba(123,163,217,0.15);
+  border-radius: 8px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  color: var(--info);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-align: center;
+}
+
 /* ═══════ FOOTER ═══════ */
 .footer {
   text-align: center;
@@ -537,6 +721,8 @@ body {
 @media (max-width: 640px) {
   .mic-btn { width: 110px; height: 110px; font-size: 38px; }
   .lang-grid { grid-template-columns: 1fr; gap: 10px; }
+  .shortcuts-grid { grid-template-columns: 1fr; }
+  .hermes-btn-row { grid-template-columns: 1fr 1fr; }
   .text-card { padding: 18px; }
   .text-card-content { font-size: 15px; }
   .btn { min-width: 70px; font-size: 10px; padding: 10px 12px; }
@@ -617,6 +803,30 @@ body {
 
   <div class="auto-save" id="autoSave">Auto-save enabled · Last saved: never</div>
 
+  <!-- Hermes Bridge -->
+
+  <section class="hermes-bridge">
+    <div class="hermes-title">Hermes Bridge</div>
+    <div class="hermes-sub">AI_Pipeline · Lokaler Server · Dauerverbindung</div>
+
+    <div class="hermes-url-row">
+      <div class="hermes-dot" id="hermesDot"></div>
+      <input class="hermes-url-input" id="hermesUrl"
+             placeholder="http://100.x.x.x:8000"
+             value="" autocomplete="off" spellcheck="false"/>
+      <button class="btn hermes" id="hermesPingBtn" style="flex:0;min-width:64px;font-size:9px">PING</button>
+    </div>
+
+    <div class="hermes-btn-row">
+      <button class="btn hermes" id="hermesStartAllBtn"><span class="icon">⚡</span>START ALL</button>
+      <button class="btn hermes" id="hermesSendBtn"><span class="icon">→</span>SEND TEXT</button>
+      <button class="btn hermes" id="hermesVoiceCmdBtn"><span class="icon">🎙</span>VOICE CMD</button>
+      <button class="btn hermes" id="hermesSyncBtn"><span class="icon">⟳</span>SYNC</button>
+    </div>
+
+    <div class="hermes-log" id="hermesLog">◆ Hermes nicht verbunden</div>
+  </section>
+
   <!-- Language Settings -->
 
   <section class="lang-section">
@@ -661,6 +871,40 @@ body {
     </div>
   </section>
 
+  <!-- Remote Control / Keyboard Shortcuts -->
+
+  <section class="remote-control">
+    <div class="remote-control-title">Remote Control</div>
+    <div class="remote-control-sub">Keyboard · Foot Pedal · Hands-Free</div>
+    <div class="shortcuts-grid">
+      <div class="shortcut-item" id="sc-space">
+        <span class="shortcut-key">SPACE</span>
+        <span class="shortcut-desc">Start / Stop</span>
+      </div>
+      <div class="shortcut-item" id="sc-p">
+        <span class="shortcut-key">P</span>
+        <span class="shortcut-desc">Pause / Resume</span>
+      </div>
+      <div class="shortcut-item" id="sc-enter">
+        <span class="shortcut-key">ENTER</span>
+        <span class="shortcut-desc">Finish &amp; Translate</span>
+      </div>
+      <div class="shortcut-item" id="sc-esc">
+        <span class="shortcut-key">ESC</span>
+        <span class="shortcut-desc">Cancel / Clear</span>
+      </div>
+      <div class="shortcut-item" id="sc-z">
+        <span class="shortcut-key">CTRL+Z</span>
+        <span class="shortcut-desc">Undo Word</span>
+      </div>
+      <div class="shortcut-item" id="sc-s">
+        <span class="shortcut-key">CTRL+S</span>
+        <span class="shortcut-desc">Save / Download</span>
+      </div>
+    </div>
+    <div class="remote-status" id="remoteStatus">◆ Keyboard control active · Ready</div>
+  </section>
+
   <!-- History -->
 
   <section class="history">
@@ -694,6 +938,8 @@ const state = {
   recognition: null,
   isListening: false,
   isPaused: false,
+  userStopped: false,   // true = user explicitly stopped; false = Chrome auto-stopped
+  isRestarting: false,  // guard against double-restart in onend
   finalTranscript: '',
   currentTranslation: '',
   isSpeaking: false,
@@ -874,9 +1120,29 @@ function setupRecognition() {
   rec.onend = function() {
     state.isListening = false;
     const mic = $('micBtn');
+
+    // Chrome auto-stops continuous recognition (silence, timeout, network).
+    // Restart after 200ms delay — calling start() synchronously in onend hangs Chrome.
+    if (!state.userStopped && !state.isPaused && !state.isRestarting) {
+      state.isRestarting = true;
+      setTimeout(function() {
+        state.isRestarting = false;
+        if (!state.userStopped && !state.isPaused) {
+          try { state.recognition.start(); } catch(e) {
+            // Restart failed — fall through to stopped UI
+            if (mic) mic.classList.remove('recording');
+            showRecordingControls(false);
+            if (state.finalTranscript.trim()) finishRecording();
+            else setStatus('Ready to record');
+          }
+        }
+      }, 200);
+      return; // keep UI in recording state while we wait
+    }
+
     if (mic) mic.classList.remove('recording');
     showRecordingControls(false);
-    
+
     if (!state.isPaused && state.finalTranscript.trim()) {
       finishRecording();
     } else if (!state.isPaused) {
@@ -894,6 +1160,7 @@ function startRecording() {
   if (!state.recognition) return;
   state.finalTranscript = '';
   state.currentTranslation = '';
+  state.userStopped = false;
   updateOriginalText('');
   updateTranslatedText('');
   state.isPaused = false;
@@ -911,15 +1178,19 @@ function startRecording() {
 }
 
 function stopRecording() {
+  state.userStopped = true;
+  state.isRestarting = false;
   if (state.recognition && state.isListening) {
     try { state.recognition.stop(); } catch (e) { console.warn(e); }
   }
 }
 
 function pauseRecording() {
-  if (!state.recognition || !state.isListening) return;
+  if (!state.recognition || (!state.isListening && !state.isRestarting)) return;
   try {
-    state.recognition.stop();
+    state.userStopped = true;
+    state.isRestarting = false;
+    if (state.isListening) state.recognition.stop();
     state.isListening = false;
     state.isPaused = true;
     const mic = $('micBtn');
@@ -935,6 +1206,7 @@ function pauseRecording() {
 function resumeRecording() {
   if (!state.recognition) return;
   state.isPaused = false;
+  state.userStopped = false;
   showPauseMenu(false);
   showRecordingControls(true);
   setStatus('◆ Resuming...', 'listening');
@@ -1151,6 +1423,7 @@ function bindEvents() {
   const micBtn = $('micBtn');
   if (micBtn) {
     micBtn.addEventListener('click', function() {
+      this.blur(); // prevent Space key from double-triggering button + keyboard handler
       if (state.isListening) stopRecording();
       else startRecording();
     });
@@ -1216,12 +1489,237 @@ function bindEvents() {
 }
 
 // ═══════════════════════════════════════════════════════════
+// HERMES BRIDGE
+// ═══════════════════════════════════════════════════════════
+const HERMES_URL_KEY = 'hermesBaseUrl';
+
+function hermesUrl() {
+  const input = $('hermesUrl');
+  return (input ? input.value.trim() : '') || localStorage.getItem(HERMES_URL_KEY) || '';
+}
+
+function hermesLog(msg, color) {
+  const el = $('hermesLog');
+  if (!el) return;
+  el.textContent = '◆ ' + msg;
+  el.style.color = color || '#a78bfa';
+}
+
+function hermesDot(status) {
+  const dot = $('hermesDot');
+  if (!dot) return;
+  dot.className = 'hermes-dot ' + (status || '');
+}
+
+async function hermesPing() {
+  const base = hermesUrl();
+  if (!base) { hermesLog('Keine URL — bitte Tailscale-IP eingeben', '#e07f7f'); return; }
+  hermesDot('checking');
+  hermesLog('Verbinde…', '#e0b06f');
+  try {
+    const r = await fetch(base + '/health', { method: 'GET', signal: AbortSignal.timeout(4000) });
+    if (r.ok) {
+      hermesDot('online');
+      hermesLog('Verbunden · ' + base, '#5eb88e');
+      localStorage.setItem(HERMES_URL_KEY, base);
+    } else {
+      // /health fehlt — versuche root
+      hermesDot('online');
+      hermesLog('Erreichbar (Status ' + r.status + ')', '#e0b06f');
+      localStorage.setItem(HERMES_URL_KEY, base);
+    }
+  } catch (e) {
+    hermesDot('offline');
+    hermesLog('Nicht erreichbar: ' + e.message, '#e07f7f');
+  }
+}
+
+async function hermesPost(endpoint, payload) {
+  const base = hermesUrl();
+  if (!base) { hermesLog('Keine URL konfiguriert', '#e07f7f'); return null; }
+  try {
+    hermesDot('checking');
+    const r = await fetch(base + endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000)
+    });
+    const data = await r.json().catch(() => ({}));
+    hermesDot('online');
+    localStorage.setItem(HERMES_URL_KEY, base);
+    return { status: r.status, data };
+  } catch (e) {
+    hermesDot('offline');
+    hermesLog('Fehler: ' + e.message, '#e07f7f');
+    return null;
+  }
+}
+
+async function hermesStartAll() {
+  hermesLog('Starte Hermes Stack…', '#e0b06f');
+  const res = await hermesPost('/api/voice/command', { command: 'hermes_start_all', source: 'speech-to-text-pro' });
+  if (res) hermesLog('Start All → ' + (res.data.status || res.data.message || 'OK') , '#5eb88e');
+}
+
+async function hermesSendText() {
+  const text = state.currentTranslation || state.finalTranscript;
+  if (!text) { hermesLog('Kein Text zum Senden', '#e07f7f'); return; }
+  hermesLog('Sende Diktat…', '#e0b06f');
+  const res = await hermesPost('/api/voice/command', {
+    command: 'dictation',
+    text: text,
+    source: 'speech-to-text-pro',
+    lang: $('inputLangSelect') ? $('inputLangSelect').value : 'de'
+  });
+  if (res) hermesLog('Gesendet ✓ — ' + text.substring(0, 40) + '…', '#5eb88e');
+}
+
+async function hermesVoiceCmd() {
+  const text = state.finalTranscript.trim();
+  if (!text) { hermesLog('Kein Text — erst diktieren', '#e07f7f'); return; }
+  hermesLog('Voice Command → Hermes…', '#e0b06f');
+  const res = await hermesPost('/api/voice/command', {
+    command: 'voice_intent',
+    text: text,
+    source: 'speech-to-text-pro'
+  });
+  if (res) hermesLog('Intent → ' + JSON.stringify(res.data).substring(0, 60), '#5eb88e');
+}
+
+async function hermesMemorySync() {
+  hermesLog('Memory Sync…', '#e0b06f');
+  const res = await hermesPost('/hermes_memory_sync', { source: 'speech-to-text-pro', ts: Date.now() });
+  if (res) hermesLog('Sync ✓', '#5eb88e');
+}
+
+function bindHermesBridge() {
+  // URL aus localStorage laden
+  const saved = localStorage.getItem(HERMES_URL_KEY);
+  const input = $('hermesUrl');
+  if (saved && input) input.value = saved;
+
+  // URL speichern bei Eingabe
+  if (input) input.addEventListener('change', function() {
+    localStorage.setItem(HERMES_URL_KEY, this.value.trim());
+  });
+
+  const pingBtn = $('hermesPingBtn');
+  if (pingBtn) pingBtn.addEventListener('click', hermesPing);
+
+  const startBtn = $('hermesStartAllBtn');
+  if (startBtn) startBtn.addEventListener('click', hermesStartAll);
+
+  const sendBtn = $('hermesSendBtn');
+  if (sendBtn) sendBtn.addEventListener('click', hermesSendText);
+
+  const voiceBtn = $('hermesVoiceCmdBtn');
+  if (voiceBtn) voiceBtn.addEventListener('click', hermesVoiceCmd);
+
+  const syncBtn = $('hermesSyncBtn');
+  if (syncBtn) syncBtn.addEventListener('click', hermesMemorySync);
+
+  // Auto-ping beim Start wenn URL bekannt
+  if (saved) setTimeout(hermesPing, 1000);
+}
+
+// ═══════════════════════════════════════════════════════════
+// REMOTE CONTROL — KEYBOARD SHORTCUTS
+// ═══════════════════════════════════════════════════════════
+function flashShortcut(id) {
+  const el = $(id);
+  if (!el) return;
+  el.classList.add('active-shortcut');
+  setTimeout(function() { el.classList.remove('active-shortcut'); }, 300);
+}
+
+function setRemoteStatus(text) {
+  const el = $('remoteStatus');
+  if (el) el.textContent = '◆ ' + text;
+}
+
+function bindKeyboardRemote() {
+  document.addEventListener('keydown', function(e) {
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      flashShortcut('sc-space');
+      if (state.isListening || state.isRestarting) {
+        stopRecording();
+        setRemoteStatus('Stopped via keyboard');
+      } else {
+        startRecording();
+        setRemoteStatus('Recording via keyboard');
+      }
+      return;
+    }
+
+    if (e.code === 'KeyP' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      flashShortcut('sc-p');
+      if (state.isPaused) {
+        resumeRecording();
+        setRemoteStatus('Resumed via keyboard');
+      } else if (state.isListening || state.isRestarting) {
+        pauseRecording();
+        setRemoteStatus('Paused via keyboard');
+      }
+      return;
+    }
+
+    if (e.code === 'Enter' && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      flashShortcut('sc-enter');
+      if (state.isPaused || state.isListening || state.isRestarting) {
+        stopRecording();
+        setRemoteStatus('Finished via keyboard');
+      }
+      return;
+    }
+
+    if (e.code === 'Escape') {
+      e.preventDefault();
+      flashShortcut('sc-esc');
+      if (state.isListening || state.isRestarting || state.isPaused) {
+        stopRecording();
+        state.isPaused = false;
+        showPauseMenu(false);
+        setRemoteStatus('Cancelled via keyboard');
+      }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') {
+      if (!state.isListening && state.finalTranscript) {
+        e.preventDefault();
+        flashShortcut('sc-z');
+        undoLastWord();
+        setRemoteStatus('Undo via keyboard');
+      }
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyS') {
+      e.preventDefault();
+      flashShortcut('sc-s');
+      downloadText();
+      setRemoteStatus('Saved via keyboard');
+      return;
+    }
+  });
+}
+
+// ═══════════════════════════════════════════════════════════
 // INITIALIZATION
 // ═══════════════════════════════════════════════════════════
 function init() {
   try {
     state.recognition = setupRecognition();
     bindEvents();
+    bindHermesBridge();
+    bindKeyboardRemote();
     updateLangBadges();
     renderHistory();
     setStatus('Ready to record');
