@@ -159,17 +159,25 @@ class BwrapRunner:
         args += ["--tmpfs", "/tmp"]
 
         # Minimal system paths always present so any executable can run.
-        # Existence checked at runtime; symlinks resolved by validate_bind_path.
+        # Symlinks (e.g. /bin -> usr/bin on Ubuntu 22+) are recreated with --symlink
+        # so they work inside the sandbox; real directories use --ro-bind.
+        seen_ro: set[str] = set()
         for path in MINIMAL_BIND_RO_DEFAULTS:
             try:
-                validated = validate_bind_path(path, rw=False)
-                if os.path.exists(validated):
-                    args += ["--ro-bind", validated, validated]
+                if not os.path.exists(path) and not os.path.islink(path):
+                    continue  # path not on this system; skip
+                if os.path.islink(path):
+                    target = os.readlink(path)
+                    args += ["--symlink", target, path]
+                else:
+                    validated = validate_bind_path(path, rw=False)
+                    if validated not in seen_ro:
+                        args += ["--ro-bind", validated, validated]
+                        seen_ro.add(validated)
             except Exception:
-                pass  # path not on this system; skip
+                pass
 
         # Additional read-only bind mounts from policy — validated against allowlist
-        seen_ro = set(MINIMAL_BIND_RO_DEFAULTS)
         for path in policy.bind_ro:
             validated = validate_bind_path(path, rw=False)
             if validated not in seen_ro and os.path.exists(validated):
