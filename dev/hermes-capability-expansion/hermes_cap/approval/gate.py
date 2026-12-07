@@ -1,8 +1,27 @@
+"""
+ApprovalGate — Ed25519 asymmetric approval signatures.
+
+Security model (F-01 fix):
+  - Mission Control holds the Ed25519 PRIVATE key (32 bytes, never shared).
+  - HERMES holds only the Ed25519 PUBLIC key (32 bytes) for verification.
+  - A valid signature is physically impossible to forge without the private key.
+  - The signed message binds: cap_id | version | approved_at | manifest_hash
+    so the approval is tied to a specific code hash and permission scope.
+  - Self-approval by HERMES is cryptographically impossible.
+"""
+
 import hashlib
-import hmac
 import json
-import secrets
 from datetime import datetime, timezone
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 
 from hermes_cap.registry.schema import (
     ApprovalRecord,
@@ -13,44 +32,47 @@ from hermes_cap.registry.schema import (
 
 class ApprovalGate:
     """
-    Mission Control approval gate.
+    Mission Control approval gate — Ed25519 asymmetric signing.
 
-    Security invariants:
-    - Only ACTIVE capabilities with a valid HMAC-SHA256 token may execute.
-    - Token = HMAC(cap_id|version|approved_at, mc_key).
-    - In production: mc_key is held exclusively by Mission Control (chmod 400,
-      owned by mc process). HERMES can verify but cannot forge tokens.
-    - No code path in can_execute() allows execution without token verification.
-    - Self-approval is cryptographically impossible without mc_key.
+    Key separation:
+      - MC: generate_mc_key() → 32-byte private key (NEVER given to HERMES)
+      - MC: get_public_key_bytes(private_key_bytes) → 32-byte public key (given to HERMES)
+      - MC: create_approval_record(cap, private_key_bytes) → signs approval
+      - HERMES: can_execute(cap, public_key_bytes) → verifies signature only
     """
 
     @staticmethod
     def generate_mc_key() -> bytes:
-        """Generate a fresh 32-byte MC key (called once at setup by Mission Control)."""
-        return secrets.token_bytes(32)
+        """Generate a fresh Ed25519 private key for Mission Control. 32 bytes raw."""
+        private_key = Ed25519PrivateKey.generate()
+        return private_key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
 
     @staticmethod
-    def _token_message(cap_id: str, version: str, approved_at: str) -> bytes:
-        return f"{cap_id}|{version}|{approved_at}".encode("utf-8")
+    def get_public_key_bytes(private_key_bytes: bytes) -> bytes:
+        """
+        Derive the Ed25519 PUBLIC verification key from the private key.
+        This is the ONLY key HERMES should receive. 32 bytes raw.
+        """
+        private_key = Ed25519PrivateKey.from_private_bytes(private_key_bytes)
+        return private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
-    def compute_token(
-        self, cap_id: str, version: str, approved_at: str, mc_key: bytes
-    ) -> str:
-        """Create an HMAC-SHA256 approval token. Only Mission Control should call this."""
-        msg = self._token_message(cap_id, version, approved_at)
-        return hmac.new(mc_key, msg, hashlib.sha256).hexdigest()
-
-    def verify_token(
-        self, token: str, cap_id: str, version: str, approved_at: str, mc_key: bytes
-    ) -> bool:
-        """Verify HMAC token using constant-time comparison (no timing attacks)."""
-        expected = self.compute_token(cap_id, version, approved_at, mc_key)
-        return hmac.compare_digest(expected, token)
+    @staticmethod
+    def _approval_message(
+        cap_id: str, version: str, approved_at: str, manifest_hash: str
+    ) -> bytes:
+        """
+        The exact bytes Mission Control signs.
+        Binds: capability identity, version, timestamp, AND manifest hash
+        (which covers permissions, parameters, bwrap_policy, implementation).
+        Any change to the capability definition produces a different manifest_hash
+        and therefore invalidates the existing approval.
+        """
+        return f"{cap_id}|{version}|{approved_at}|{manifest_hash}".encode("utf-8")
 
     def generate_manifest(self, cap: CapabilityDefinition) -> dict:
         """
-        Generate the review manifest Mission Control sees before approving.
-        Contains exactly what MC approves — no undocumented side effects possible.
+        Canonical manifest Mission Control reviews before signing.
+        Contains all security-relevant fields — no undocumented side effects possible.
         """
         return {
             "review_type": "capability_approval",
@@ -96,38 +118,98 @@ class ApprovalGate:
         }
 
     def manifest_hash(self, cap: CapabilityDefinition) -> str:
-        """SHA-256 of canonical manifest JSON (proves which manifest MC reviewed)."""
-        manifest = self.generate_manifest(cap)
-        canonical = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
+        """
+        SHA-256 of the security-relevant fields only.
+
+        Status is intentionally excluded: PENDING_REVIEW → APPROVED → ACTIVE are
+        legitimate lifecycle transitions that must NOT invalidate an existing approval.
+        Only changes to permissions, parameters, resource limits, bwrap policy, or
+        implementation require re-approval.
+        """
+        m = self.generate_manifest(cap)
+        hashable = {
+            "cap_id": m["cap_id"],
+            "cap_name": m["cap_name"],
+            "version": m["version"],
+            "description": m["description"],
+            "parameters": m["parameters"],
+            "side_effects": m["side_effects"],
+            "permissions": m["permissions"],
+            "resource_limits": m["resource_limits"],
+            "bwrap_policy": m["bwrap_policy"],
+            "implementation_kind": m["implementation_kind"],
+            "implementation_command": m["implementation_command"],
+        }
+        canonical = json.dumps(hashable, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
     def create_approval_record(
         self, cap: CapabilityDefinition, mc_key: bytes, notes: str = ""
     ) -> ApprovalRecord:
         """
-        Called by Mission Control to approve a capability.
-        Returns an ApprovalRecord containing a valid HMAC token.
+        Called by Mission Control ONLY.
+        Signs with Ed25519 private key. Approval is bound to cap_id, version,
+        timestamp, AND manifest_hash (permissions + code hash).
+
+        Args:
+            cap: The capability being approved (must be in PENDING_REVIEW status).
+            mc_key: 32-byte Ed25519 PRIVATE key — held exclusively by Mission Control.
+            notes: Optional review notes.
+
+        Returns:
+            ApprovalRecord with Ed25519 signature (128 hex chars in approval_token).
         """
         approved_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        token = self.compute_token(cap.id, cap.version, approved_at, mc_key)
+        mhash = self.manifest_hash(cap)
+        msg = self._approval_message(cap.id, cap.version, approved_at, mhash)
+        private_key = Ed25519PrivateKey.from_private_bytes(mc_key)
+        sig_bytes = private_key.sign(msg)
         return ApprovalRecord(
             approved_by="mission_control",
             approved_at=approved_at,
-            approval_token=token,
-            manifest_hash=self.manifest_hash(cap),
+            approval_token=sig_bytes.hex(),   # 64 bytes → 128 hex chars
+            manifest_hash=mhash,
             notes=notes,
+            signature_algorithm="ed25519",
         )
 
+    def verify_signature(
+        self,
+        token: str,
+        cap_id: str,
+        version: str,
+        approved_at: str,
+        manifest_hash: str,
+        public_key_bytes: bytes,
+    ) -> bool:
+        """
+        Verify Ed25519 signature using the PUBLIC key only.
+        Returns True iff the signature was created with the matching private key.
+        HERMES can call this — it cannot forge a signature without the private key.
+        """
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            public_key = Ed25519PublicKey.from_public_bytes(public_key_bytes)
+            sig_bytes = bytes.fromhex(token)
+            msg = self._approval_message(cap_id, version, approved_at, manifest_hash)
+            public_key.verify(sig_bytes, msg)
+            return True
+        except (InvalidSignature, ValueError, Exception):
+            return False
+
     def can_execute(
-        self, cap: CapabilityDefinition, mc_key: bytes
+        self, cap: CapabilityDefinition, public_key_bytes: bytes
     ) -> tuple[bool, str]:
         """
-        Returns (True, "ok") only when ALL three conditions hold:
+        Returns (True, "ok") only when ALL conditions hold:
           1. status is ACTIVE
           2. approval record exists with non-empty token and approved_at
-          3. HMAC token is cryptographically valid
+          3. signature_algorithm is "ed25519"
+          4. Ed25519 signature is cryptographically valid against public key
+          5. manifest_hash in record matches re-computed manifest (permissions unchanged)
 
-        Any failure returns (False, reason). No execution without all three.
+        HERMES holds only public_key_bytes — it cannot forge an approval.
+        Any field in any failure path returns (False, reason) — no silent failures.
         """
         if cap.status != CapabilityStatus.ACTIVE:
             return False, (
@@ -143,14 +225,32 @@ class ApprovalGate:
         if not cap.approval.approved_at:
             return False, "approved_at is empty"
 
-        token_valid = self.verify_token(
+        if cap.approval.signature_algorithm != "ed25519":
+            return False, (
+                f"signature_algorithm is {cap.approval.signature_algorithm!r}, "
+                "must be 'ed25519' — legacy HMAC tokens are not accepted"
+            )
+
+        # Verify manifest hash has not changed since approval (permissions/code drift check)
+        current_manifest_hash = self.manifest_hash(cap)
+        if cap.approval.manifest_hash != current_manifest_hash:
+            return False, (
+                "manifest_hash mismatch — capability definition changed since approval; "
+                "re-approval required"
+            )
+
+        sig_valid = self.verify_signature(
             cap.approval.approval_token,
             cap.id,
             cap.version,
             cap.approval.approved_at,
-            mc_key,
+            cap.approval.manifest_hash,
+            public_key_bytes,
         )
-        if not token_valid:
-            return False, "approval_token HMAC verification failed — token is invalid or forged"
+        if not sig_valid:
+            return False, (
+                "Ed25519 signature verification failed — "
+                "token is invalid, forged, or signed with a different key"
+            )
 
         return True, "ok"
