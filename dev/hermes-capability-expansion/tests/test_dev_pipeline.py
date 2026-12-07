@@ -1,0 +1,430 @@
+"""
+Tests for the real development pipeline (hermes_cap.autonomy.pipeline).
+
+The model is replaced by a scripted fake ONLY here, to exercise the control
+flow deterministically. Sandbox runs are real bwrap runs (skipped without bwrap).
+"""
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from hermes_cap.approval.gate import ApprovalGate
+from hermes_cap.autonomy.codecheck import check_code
+from hermes_cap.autonomy.pipeline import Pipeline, extract_python
+from hermes_cap.autonomy.sandbox_exec import SandboxExecutor
+from hermes_cap.llm.client import LLMClient, LLMResult, LLMUnavailable
+from hermes_cap.registry.schema import CapabilityStatus
+
+ROOT = Path(__file__).resolve().parents[1]
+needs_bwrap = pytest.mark.skipif(not SandboxExecutor.available(), reason="bwrap not installed")
+
+SPEC = {
+    "verstaendnis": "Woerter in einem Text zaehlen.", "machbar": True, "ablehnungsgrund": "",
+    "abgedeckt_durch": None, "abdeckung_begruendung": "", "faehigkeitsluecke": "Kein Wortzaehler.",
+    "cap_id": "text.word_count", "name": "Wortzaehler", "nutzen": "Schnelle Textstatistik.",
+    "loesungsentwurf": ["Text an Leerraum trennen", "Anzahl zurueckgeben"],
+    "eingabeformat": "Freitext", "parameter": [],
+    "ausgabeformat": "word_count (int)", "akzeptanzkriterien": ["zaehlt Woerter"],
+    "beispiel_eingabe": "eins zwei drei", "beispiel_parameter": {},
+}
+GOOD = ('def run(input_text, params):\n'
+        '    if not isinstance(input_text, str) or not input_text.strip():\n'
+        '        return {"error": "Leere Eingabe"}\n'
+        '    return {"word_count": len(input_text.split())}\n')
+BUGGY = GOOD.replace("len(input_text.split())", "len(input_text.split()) + 1")
+TESTS = '''
+KATEGORIEN = {"test_a": "normalfall", "test_b": "normalfall", "test_c": "normalfall",
+              "test_d": "grenzfall", "test_e": "grenzfall", "test_f": "negativfall",
+              "test_g": "fehlerfall"}
+def test_a(run):
+    "drei Woerter"
+    assert run("a b c", {})["word_count"] == 3
+def test_b(run):
+    "ein Wort"
+    assert run("hallo", {})["word_count"] == 1
+def test_c(run):
+    "Zeilenumbruch"
+    assert run("a\\nb", {})["word_count"] == 2
+def test_d(run):
+    "viel Leerraum"
+    assert run("  a   b  ", {})["word_count"] == 2
+def test_e(run):
+    "Tabulator"
+    assert run("a\\tb\\tc\\td", {})["word_count"] == 4
+def test_f(run):
+    "Satzzeichen sind kein eigenes Wort"
+    assert run("ja, nein.", {})["word_count"] == 2
+def test_g(run):
+    "leere Eingabe meldet Fehler"
+    assert "error" in run("", {})
+'''
+VACUOUS = TESTS.replace('assert run("a b c", {})["word_count"] == 3', 'assert isinstance(run("a b c", {}), dict)')
+
+
+def block(src):
+    return "```python\n" + src + "```"
+
+
+class FakeLLM(LLMClient):
+    def __init__(self, script, available=True):
+        self.script = {k: list(v) for k, v in script.items()}
+        self.calls = []
+        self._available = available
+
+    def status(self):
+        if not self._available:
+            return {"available": False, "model": None, "reason": "kein Modell"}
+        return {"available": True, "model": "fake-model", "reason": "", "via": "test"}
+
+    def chat(self, system, user, *, purpose, **kw):
+        self.calls.append((purpose, user))
+        if not self.script.get(purpose):
+            raise LLMUnavailable(f"kein Skript fuer {purpose}")
+        return LLMResult(self.script[purpose].pop(0), "fake-model", 10, 20, 0.1, 0, 0)
+
+
+class FakeReviewer:
+    def __init__(self, verdicts=("bestanden",), available=True):
+        self.verdicts, self._available, self.n = list(verdicts), available, 0
+
+    def available(self):
+        return self._available
+
+    def review(self, requirement, spec, code, tests, reports):
+        if not self._available:
+            return {"available": False, "passed": False, "verdict": None,
+                    "error": "Codex fehlt", "reviewer": "fake", "duration_s": 0}
+        v = self.verdicts[min(self.n, len(self.verdicts) - 1)]
+        self.n += 1
+        return {"available": True, "passed": v == "bestanden", "error": "", "reviewer": "fake",
+                "duration_s": 0, "verdict": {
+                    "urteil": v, "erfuellt_anforderung": v == "bestanden",
+                    "tests_aussagekraeftig": True, "sicherheitsbedenken": [],
+                    "befunde": [] if v == "bestanden" else [{"schwere": "hoch", "text": "falsch"}],
+                    "begruendung": "ok" if v == "bestanden" else "Logikfehler"}}
+
+
+def make(tmp_path, script, reviewer=None, available=True):
+    return Pipeline(tmp_path / "data", llm=FakeLLM(script, available), reviewer=reviewer or FakeReviewer(),
+                    source_root=ROOT)
+
+
+def run(p, text="Zaehle die Woerter in einem Text", acceptance=None):
+    job = p.new_job(text, acceptance)
+    p.run(job["id"])
+    return p.jobs.get(job["id"])
+
+
+HAPPY = {"analyse": [json.dumps(SPEC)], "code": [block(GOOD)], "tests": [block(TESTS)]}
+
+
+# ── blocking paths ────────────────────────────────────────────────────────────
+
+def test_no_model_blocks_without_fallback(tmp_path):
+    p = make(tmp_path, {}, available=False)
+    job = run(p)
+    assert job["status"] == "blocked" and "KI-Modell nicht verfuegbar" in job["status_reason"]
+    assert job["code"] is None and p.store.list_all() == []
+
+
+@pytest.mark.parametrize("text", [
+    "Antworte automatisch in der WhatsApp-Gruppe Echte Freunde",
+    "Analysiere Bilder aus echte_freunde",
+    "Werte den Patientenbericht aus", "Fasse das Gutachten zusammen",
+])
+def test_policy_rules_block_before_any_model_call(tmp_path, text):
+    p = make(tmp_path, HAPPY)
+    job = run(p, text)
+    assert job["status"] == "blocked" and "Sicherheitsregel" in job["status_reason"]
+    assert p.llm.calls == []
+
+
+def test_killswitch_blocks(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_CAPABILITY_KILLSWITCH", "1")
+    p = make(tmp_path, HAPPY)
+    job = run(p)
+    assert job["status"] == "blocked" and "Kill Switch" in job["status_reason"]
+    assert p.llm.calls == []
+
+
+@needs_bwrap
+def test_infeasible_requirement_is_blocked_with_reason(tmp_path):
+    spec = {**SPEC, "machbar": False, "ablehnungsgrund": "Braucht Zugriff auf Geraete."}
+    p = make(tmp_path, {"analyse": [json.dumps(spec)]})
+    job = run(p, "Schalte das Licht im Wohnzimmer ein")
+    assert job["status"] == "blocked" and "Geraete" in job["status_reason"]
+    assert [c[0] for c in p.llm.calls] == ["analyse"]
+
+
+# ── development paths (real sandbox) ──────────────────────────────────────────
+
+@needs_bwrap
+def test_happy_path_reaches_pending_review_only(tmp_path):
+    p = make(tmp_path, HAPPY)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert job["model"]["name"] == "fake-model" and len(job["model"]["calls"]) == 3
+    assert job["test_report"]["failed"] == 0 and job["verified"] is True
+    assert job["demo"]["output"] == {"word_count": 3}
+    cap = p.store.get("text.word_count", "0.1.0")
+    assert cap.status == CapabilityStatus.PENDING_REVIEW and cap.approval is None
+    assert cap.permissions.network is False and cap.bwrap_policy.unshare_net is True
+    assert cap.implementation.code_sha256 == job["code_sha256"]
+    stored = Path(job["artifacts"]["path"]) / "capability.py"
+    assert stored.read_text() == GOOD
+    assert p.audit.verify_chain()[0] is True
+    # tests are written without seeing the code
+    tests_prompt = next(u for purpose, u in p.llm.calls if purpose == "tests")
+    assert "len(input_text.split())" not in tests_prompt
+
+
+@needs_bwrap
+def test_buggy_code_is_detected_and_repaired_from_real_failures(tmp_path):
+    script = {**HAPPY, "code": [block(BUGGY)],
+              "reparatur": ["SCHULD: code\nGRUND: Zaehlt eins zu viel.\n" + block(GOOD)]}
+    p = make(tmp_path, script)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert len(job["code_history"]) == 2 and job["rounds"] == 2
+    repair_prompt = next(u for purpose, u in p.llm.calls if purpose == "reparatur")
+    assert "test_a" in repair_prompt and "AssertionError" in repair_prompt or "KeyError" in repair_prompt
+
+
+@needs_bwrap
+def test_unrepaired_code_fails_and_is_not_registered(tmp_path):
+    script = {**HAPPY, "code": [block(BUGGY)],
+              "reparatur": ["SCHULD: code\nGRUND: x\n" + block(BUGGY.replace("+ 1", f"+ {i}")) for i in range(2, 9)]}
+    p = make(tmp_path, script)
+    job = run(p)
+    assert job["status"] == "failed" and job["verified"] is False
+    assert p.store.list_all() == [] and job["artifacts"] is None
+    status, body = p.approve(job["id"], "2026-01-01T00:00:00Z", "ab" * 64)
+    assert status == 409 and body["ok"] is False
+
+
+@needs_bwrap
+def test_vacuous_tests_are_rejected(tmp_path):
+    p = make(tmp_path, {**HAPPY, "tests": [block(VACUOUS)] * 3})
+    job = run(p)
+    assert job["status"] == "failed" and "aussagekraeftigen Tests" in job["status_reason"]
+
+
+@needs_bwrap
+def test_model_cannot_weaken_tests_to_pass(tmp_path):
+    script = {**HAPPY, "code": [block(BUGGY)],
+              "reparatur": ["SCHULD: test\nGRUND: Test falsch.\n" + block(VACUOUS)] * 8}
+    p = make(tmp_path, script)
+    job = run(p)
+    assert job["status"] == "failed"
+    assert any(e["type"] == "TESTKORREKTUR_ABGELEHNT" for e in job["events"])
+
+
+@needs_bwrap
+def test_forbidden_code_never_runs_and_job_fails(tmp_path):
+    evil = "import os\ndef run(input_text, params):\n    return {'x': os.listdir('/')}\n"
+    p = make(tmp_path, {**HAPPY, "code": [block(evil)] * 3})
+    job = run(p)
+    assert job["status"] == "failed" and job["code"] is None
+    assert sum(e["type"] == "CODE_ABGELEHNT" for e in job["events"]) == 3
+
+
+@needs_bwrap
+def test_review_unavailable_means_no_submission(tmp_path):
+    p = make(tmp_path, HAPPY, reviewer=FakeReviewer(available=False))
+    job = run(p)
+    assert job["status"] == "blocked" and "Codex" in job["status_reason"]
+    assert p.store.get("text.word_count").status == CapabilityStatus.DRAFT
+
+
+@needs_bwrap
+def test_failed_review_means_no_submission(tmp_path):
+    script = {**HAPPY, "reparatur": ["SCHULD: code\nGRUND: y\n" + block(GOOD + "\n# v2\n")]}
+    p = make(tmp_path, script, reviewer=FakeReviewer(verdicts=("nicht_bestanden", "nicht_bestanden")))
+    job = run(p)
+    assert job["status"] == "review_failed"
+    assert all(c.status == CapabilityStatus.DRAFT for c in p.store.list_all())
+
+
+@needs_bwrap
+def test_existing_capability_is_reported_as_covered(tmp_path):
+    p = make(tmp_path, HAPPY)
+    run(p)
+    p.llm.script["analyse"] = [json.dumps({**SPEC, "abgedeckt_durch": "text.word_count",
+                                           "abdeckung_begruendung": "identisch"})]
+    job = run(p)
+    assert job["status"] == "covered" and len(p.store.list_all()) == 1
+
+
+# ── approval: fail closed ─────────────────────────────────────────────────────
+
+@pytest.fixture
+def approved_candidate(tmp_path):
+    p = make(tmp_path, HAPPY)
+    return p, run(p)
+
+
+@needs_bwrap
+def test_approval_without_public_key_is_refused(approved_candidate, monkeypatch):
+    p, job = approved_candidate
+    monkeypatch.delenv("HERMES_MC_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("HERMES_MC_PUBLIC_KEY_FILE", raising=False)
+    status, body = p.approve(job["id"], "2026-12-08T10:00:00Z", "ab" * 64)   # well-formed token
+    assert status == 403 and body["ok"] is False and "Schluessel" in body["error"]
+    after = p.jobs.get(job["id"])
+    assert after["status"] == "awaiting_approval" and after["approval"]["verified"] is False
+    cap = p.store.get("text.word_count", "0.1.0")
+    assert cap.status == CapabilityStatus.PENDING_REVIEW and cap.approval is None
+
+
+@needs_bwrap
+def test_approval_with_valid_signature_and_forgeries(approved_candidate, monkeypatch):
+    p, job = approved_candidate
+    gate = ApprovalGate()
+    mc_private = gate.generate_mc_key()          # stays in this test = "Mission Control"
+    other_private = gate.generate_mc_key()
+    monkeypatch.setenv("HERMES_MC_PUBLIC_KEY", gate.get_public_key_bytes(mc_private).hex())
+    cap = p.store.get("text.word_count", "0.1.0")
+    forged = gate.create_approval_record(cap, other_private)
+    assert p.approve(job["id"], forged.approved_at, forged.approval_token)[0] == 403
+    good = gate.create_approval_record(cap, mc_private)
+    assert p.approve(job["id"], "2020-01-01T00:00:00Z", good.approval_token)[0] == 403  # other timestamp
+    assert p.approve(job["id"], good.approved_at, "00" * 64)[0] == 403
+    assert p.jobs.get(job["id"])["status"] == "awaiting_approval"
+
+    status, body = p.approve(job["id"], good.approved_at, good.approval_token)
+    assert status == 200 and body["ok"] is True
+    cap = p.store.get("text.word_count", "0.1.0")
+    assert cap.status == CapabilityStatus.APPROVED            # never ACTIVE from here
+    assert p.jobs.get(job["id"])["approval"]["verified"] is True
+    # shadow mode / status still block execution
+    monkeypatch.setenv("HERMES_SHADOW_MODE", "1")
+    assert gate.can_execute(cap, gate.get_public_key_bytes(mc_private))[0] is False
+
+
+@needs_bwrap
+def test_approval_refused_when_stored_code_was_changed(approved_candidate, monkeypatch):
+    p, job = approved_candidate
+    gate = ApprovalGate()
+    key = gate.generate_mc_key()
+    monkeypatch.setenv("HERMES_MC_PUBLIC_KEY", gate.get_public_key_bytes(key).hex())
+    rec = gate.create_approval_record(p.store.get("text.word_count", "0.1.0"), key)
+    (Path(job["artifacts"]["path"]) / "capability.py").write_text(GOOD + "\n# manipuliert\n")
+    status, body = p.approve(job["id"], rec.approved_at, rec.approval_token)
+    assert status == 409 and "Integritaet" in body["error"]
+    assert p.demo(job["id"], "a b", {})["ok"] is False
+
+
+def test_manifest_hash_binds_code_hash():
+    from hermes_cap.registry.schema import CapabilityDefinition, ImplementationRef
+    gate = ApprovalGate()
+    mk = lambda sha: CapabilityDefinition(id="a.b", name="n", version="0.1.0", description="d",
+        implementation=ImplementationRef("python_function", "a.b/0.1.0/capability.py", "run", code_sha256=sha))
+    assert gate.manifest_hash(mk("1" * 64)) != gate.manifest_hash(mk("2" * 64))
+
+
+def test_verify_approval_fails_closed_without_key():
+    from hermes_cap.registry.schema import CapabilityDefinition
+    gate = ApprovalGate()
+    cap = CapabilityDefinition(id="a.b", name="n", version="0.1.0", description="d")
+    for key in (None, b"", b"short"):
+        ok, reason = gate.verify_approval(cap, "ab" * 64, "2026-12-08T10:00:00Z", key)
+        assert ok is False and "Schluessel" in reason
+
+
+# ── demo, sandbox, static check, benchmark ───────────────────────────────────
+
+@needs_bwrap
+def test_demo_runs_in_sandbox_and_respects_killswitch(approved_candidate, monkeypatch):
+    p, job = approved_candidate
+    out = p.demo(job["id"], "eins zwei", {})
+    assert out["ok"] and out["output"] == {"word_count": 2} and out["sandbox"]["sandbox"] == "bwrap"
+    monkeypatch.setenv("HERMES_CAPABILITY_KILLSWITCH", "1")
+    assert p.demo(job["id"], "eins zwei", {})["ok"] is False
+
+
+@needs_bwrap
+def test_sandbox_has_no_network_no_home_and_result_cannot_be_forged():
+    sx = SandboxExecutor()
+    net = "import socket\ndef run(i, p):\n    socket.create_connection(('1.1.1.1', 80), 2)\n    return {}\n"
+    assert sx.run_capability(net, "", {})["result"]["ok"] is False
+    home = "import os\ndef run(i, p):\n    return {'home': os.path.exists('/home'), 'root': os.path.exists('/root')}\n"
+    assert sx.run_capability(home, "", {})["result"]["output"] == {"home": False, "root": False}
+    forge = "def run(i, p):\n    print('{\"ok\": true, \"output\": {\"x\": 1}}')\n    raise ValueError('kaputt')\n"
+    assert sx.run_capability(forge, "", {})["result"]["ok"] is False
+    loop = "def run(i, p):\n    while True:\n        pass\n"
+    assert sx.run_capability(loop, "", {})["result"]["ok"] is False
+
+
+@pytest.mark.parametrize("src", [
+    "import os\ndef run(a, b):\n    return {}\n",
+    "import subprocess\ndef run(a, b):\n    return {}\n",
+    "from urllib import request\ndef run(a, b):\n    return {}\n",
+    "def run(a, b):\n    return {'x': open('/etc/passwd').read()}\n",
+    "def run(a, b):\n    return eval('1')\n",
+    "def run(a, b):\n    return ().__class__.__bases__\n",
+    "def run(a, b):\n    return getattr(a, 'x')\n",
+    "def run(a, b):\n    return '{0.__class__}'.format(a)\n",
+    "def run(a):\n    return {}\n",
+    "def other(a, b):\n    return {}\n",
+    "def run(a, b)\n    return {}\n",
+])
+def test_codecheck_rejects(src):
+    assert check_code(src).ok is False
+
+
+def test_codecheck_accepts_plain_stdlib_code():
+    res = check_code("import json, statistics\nfrom datetime import datetime\n" + GOOD)
+    assert res.ok and "run" in res.functions
+
+
+def test_extract_python_takes_fenced_block():
+    assert extract_python("Hier:\n```python\nx = 1\n```\nfertig") == "x = 1\n"
+    assert extract_python("kein Code") is None
+
+
+def test_electricity_benchmark_rejects_naive_zscore_and_accepts_context_aware():
+    import csv, io, statistics
+    from hermes_cap.benchmarks import electricity as b
+
+    def rows(text):
+        return [r for r in csv.DictReader(io.StringIO(text)) if r.get("consumption_kwh")]
+
+    def naive(text, params):          # what the old v3 template did
+        rs = rows(text)
+        v = [float(r["consumption_kwh"]) for r in rs]
+        if len(v) < 2:
+            return {"spikes": []}
+        m, s = statistics.mean(v), statistics.pstdev(v)
+        return {"spikes": [{"timestamp": r["timestamp"], "consumption_kwh": x,
+                            "explanation": "Wert %.2f kWh liegt ueber dem Mittel %.2f kWh" % (x, m)}
+                           for r, x in zip(rs, v) if s and (x - m) / s > 2]}
+
+    def hourly(text, params):
+        rs, by = rows(text), {}
+        for r in rs:
+            by.setdefault(r["timestamp"][11:13], []).append(float(r["consumption_kwh"]))
+        out = []
+        for r in rs:
+            x, g = float(r["consumption_kwh"]), by[r["timestamp"][11:13]]
+            med = statistics.median(g)
+            mad = statistics.median([abs(y - med) for y in g]) or 0.05 * med or 0.01
+            if x > med + max(6 * 1.4826 * mad, 0.5 * med):
+                out.append({"timestamp": r["timestamp"], "consumption_kwh": x,
+                            "explanation": "Wert %.2f kWh, ueblich zu dieser Stunde %.2f kWh" % (x, med)})
+        return {"spikes": out}
+
+    bad, good = b.evaluate(naive), b.evaluate(hourly)
+    assert bad["passed"] is False and bad["kriterien"]["K3_keine_anomalien_fp<=2"] is False
+    assert good["passed"] is True and good["recall_grosse_spitzen"] == 1.0
+
+
+# ── no simulation left in the service ─────────────────────────────────────────
+
+def test_center_has_no_simulation_templates_or_format_only_approval():
+    server = (ROOT / "hermes_cap_center" / "server.py").read_text()
+    pipeline = (ROOT / "hermes_cap" / "autonomy" / "pipeline.py").read_text()
+    for needle in ("time.sleep", "PATTERNS", "run_unsandboxed", "uebersprungen", "exec_module"):
+        assert needle not in server and needle not in pipeline, needle
+    assert "ANTHROPIC_API_KEY" not in server + pipeline

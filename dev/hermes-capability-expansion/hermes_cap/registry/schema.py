@@ -96,6 +96,9 @@ class ImplementationRef:
     module_or_command: str
     entrypoint: str
     harness_path: Optional[str] = None
+    # SHA-256 of the implementing source file. When set it is part of the
+    # approval manifest hash, so an approval is bound to the exact code.
+    code_sha256: Optional[str] = None
 
 
 # ─── Approval Record ─────────────────────────────────────────────────────────
@@ -277,6 +280,7 @@ def cap_from_dict(d: dict) -> CapabilityDefinition:
             module_or_command=i["module_or_command"],
             entrypoint=i["entrypoint"],
             harness_path=i.get("harness_path"),
+            code_sha256=i.get("code_sha256"),
         )
 
     def _approval(a: Optional[dict]) -> Optional[ApprovalRecord]:

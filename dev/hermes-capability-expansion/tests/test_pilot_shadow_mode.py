@@ -680,15 +680,26 @@ class TestRollbackProcedure:
         spec_obj = importlib.util.find_spec("hermes_cap")
         assert spec_obj is not None, "hermes_cap package must be importable"
         pkg_path = Path(spec_obj.origin).parent
-        # Search for any import of JARVIS/HA/WhatsApp modules (not internal HERMES terms)
-        forbidden = ["jarvis", "home_assistant", "whatsapp"]
+        # No import of JARVIS/HA/WhatsApp modules anywhere in the package. (Checked on
+        # import statements: user-facing texts such as the safety rule that blocks
+        # requests about a protected WhatsApp group may name these systems.)
+        import ast
+        forbidden = ["jarvis", "home_assistant", "homeassistant", "whatsapp"]
         for py_file in pkg_path.rglob("*.py"):
-            content = py_file.read_text(errors="replace").lower()
-            for term in forbidden:
-                assert term not in content, (
-                    f"hermes_cap/{py_file.name} contains forbidden reference {term!r} — "
-                    "HERMES must remain independent of JARVIS/HA/WhatsApp."
-                )
+            tree = ast.parse(py_file.read_text(errors="replace"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    modules = [node.module or ""]
+                else:
+                    continue
+                for mod in modules:
+                    for term in forbidden:
+                        assert term not in mod.lower(), (
+                            f"hermes_cap/{py_file.name} imports {mod!r} — "
+                            "HERMES must remain independent of JARVIS/HA/WhatsApp."
+                        )
 
 
 # ═════════════════════════════════════════════════════════════════════════════

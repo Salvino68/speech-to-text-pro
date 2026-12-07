@@ -1,0 +1,1040 @@
+"""
+Capability development pipeline — the real one.
+
+For a requirement in natural language the pipeline
+
+  1. checks kill switch, hard policy rules, model and sandbox availability,
+  2. has the HERMES main model analyse the requirement semantically, compare it
+     with existing capabilities and design a solution (spec),
+  3. has the model write new Python code for the spec,
+  4. has the model — in a separate request that never sees the code — write
+     tests from the spec,
+  5. statically checks code and tests, proves the tests are not vacuous
+     (they must fail against stub implementations), and runs them in bwrap,
+  6. lets the model repair code (or a test that contradicts the spec) from the
+     real failure output, for a bounded number of rounds,
+  7. optionally runs a hand-written independent acceptance benchmark,
+  8. versions the artefacts, registers the capability as DRAFT,
+  9. obtains an independent Codex review,
+ 10. only then moves it to PENDING_REVIEW for Mission Control.
+
+Every event stored on a job is something that actually happened. There is no
+simulated progress, no template fallback and no path on which the pipeline
+approves or activates anything itself.
+"""
+
+import ast
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import traceback
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from hermes_cap.approval.gate import ApprovalGate
+from hermes_cap.audit.log import AuditLog
+from hermes_cap.autonomy.codecheck import ALLOWED_IMPORTS, check_code
+from hermes_cap.autonomy.codex_review import CodexReviewer
+from hermes_cap.autonomy.sandbox_exec import (
+    SANDBOX_LIMITS, SANDBOX_POLICY, SandboxExecutor,
+)
+from hermes_cap.gap_analyzer.analyzer import GapAnalyzer
+from hermes_cap.killswitch import is_capability_expansion_enabled, is_shadow_mode_enabled
+from hermes_cap.llm.client import LLMClient, LLMUnavailable
+from hermes_cap.registry.schema import (
+    ApprovalRecord, CapabilityDefinition, CapabilityStatus, ImplementationRef,
+    ParameterDef, PermissionSet, SandboxRequired,
+)
+from hermes_cap.registry.store import CapabilityStore
+
+MAX_VERIFY_ROUNDS = 6        # sandbox verification rounds incl. model repairs
+MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
+MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
+MAX_REVIEWS = 2              # Codex reviews per job (initial + one after repair)
+MIN_TESTS = 6
+CATEGORIES = ("normalfall", "grenzfall", "negativfall", "fehlerfall")
+
+# Hard, deterministic policy rules. These are safety guards that apply before
+# any model is asked; they are not templates and select no solution.
+POLICY_BLOCKS = (
+    (re.compile(r"echte[\s_-]*freunde", re.I),
+     "Die WhatsApp-Gruppe „Echte Freunde“ ist für jede automatische Kommunikation, "
+     "Bildanalyse und Verarbeitung durch HERMES/JARVIS dauerhaft gesperrt. "
+     "Aufträge mit Bezug auf diese Gruppe werden nicht entwickelt."),
+    (re.compile(r"patient|gutachten|arztbrief|krankenakte|befundbericht", re.I),
+     "Patientendaten und Gutachten sind in der Entwicklungsumgebung nicht zugelassen. "
+     "Aufträge mit diesem Bezug werden hier nicht entwickelt."),
+)
+
+BENCHMARKS = {"electricity": "hermes_cap/benchmarks/electricity.py"}
+
+
+class Blocked(Exception):
+    """The job cannot be worked on (policy, missing model/sandbox, infeasible)."""
+
+
+class _Covered(Blocked):
+    """An existing capability already fulfils the requirement."""
+
+
+class Failed(Exception):
+    """Development was attempted and did not reach the required quality."""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def extract_python(text: str) -> Optional[str]:
+    """Return the Python source from a model answer (largest fenced block)."""
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", text, flags=re.S)
+    if blocks:
+        return max(blocks, key=len).strip() + "\n"
+    stripped = text.strip()
+    try:
+        ast.parse(stripped)
+    except SyntaxError:
+        return None
+    return stripped + "\n" if "def " in stripped else None
+
+
+def extract_json(text: str) -> Optional[dict]:
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        pass
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        try:
+            obj = json.loads(text[start:end + 1])
+            return obj if isinstance(obj, dict) else None
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def read_test_categories(tests_source: str) -> tuple:
+    """(test names, KATEGORIEN dict) read from the AST — the file is not executed."""
+    tree = ast.parse(tests_source)
+    names = [n.name for n in tree.body
+             if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+    cats = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "KATEGORIEN"):
+            try:
+                value = ast.literal_eval(node.value)
+            except (ValueError, SyntaxError):
+                value = {}
+            if isinstance(value, dict):
+                cats = {str(k): str(v) for k, v in value.items()}
+    return names, cats
+
+
+# ── Prompts ──────────────────────────────────────────────────────────────────
+
+_FRAME = """Technischer Rahmen einer HERMES-Faehigkeit (nicht verhandelbar):
+- Ein einzelnes Python-3-Modul mit der Funktion run(input_text: str, params: dict) -> dict.
+- Reine Datenverarbeitung mit der Standardbibliothek. Erlaubte Importe: {imports}.
+- Kein Netzwerk, keine Dateien (kein open), keine Prozesse, keine Geraete, kein Versenden von
+  Nachrichten, kein Zugriff auf andere Dienste, kein eval/exec/getattr, keine Dunder-Attribute.
+- Alle Daten kommen als Text in input_text (z. B. CSV, JSON oder Freitext), Einstellungen in params
+  (alle Parameter optional mit sinnvollen Standardwerten).
+- Rueckgabe ist ein JSON-serialisierbares dict. Bei unbrauchbarer Eingabe wird
+  {{"error": "<verstaendliche deutsche Meldung>"}} zurueckgegeben, niemals eine Ausnahme ausgeloest.
+  Bei gueltiger Eingabe enthaelt die Rueckgabe keinen Schluessel "error".
+- Deterministisch: gleiche Eingabe, gleiche Ausgabe.""".format(
+    imports=", ".join(sorted(i for i in ALLOWED_IMPORTS if not i.startswith("_"))))
+
+_SYS_ANALYSE = """Du bist die Anforderungsanalyse der HERMES Capability Expansion. HERMES ist ein privater,
+lokal betriebener KI-Assistent. Der Nutzer beschreibt in natuerlicher Sprache eine neue Faehigkeit.
+Verstehe, was er wirklich erreichen will, pruefe gegen die vorhandenen Faehigkeiten, benenne die
+tatsaechliche Luecke und entwirf eine geeignete Loesung.
+
+""" + _FRAME + """
+
+Regeln fuer die Analyse:
+- Verlangt die Anforderung im Kern etwas, das in diesem Rahmen nicht moeglich ist (z. B. Geraete
+  schalten, Nachrichten senden, Live-Daten abrufen, Bilder oder Audio verarbeiten, auf Konten
+  zugreifen), dann setze "machbar": false und erklaere in "ablehnungsgrund", warum und was dafuer
+  noetig waere. Entwirf keinen Ersatz, der die Anforderung nicht wirklich erfuellt.
+- Gibt es einen vollwertigen Datenverarbeitungskern, dessen Daten als Text uebergeben werden
+  koennen, ist die Anforderung machbar.
+- Erfuellt eine Faehigkeit aus dem Capability-Register die Anforderung bereits vollstaendig, nenne
+  deren ID in "abgedeckt_durch" (sonst null). Schnittstellen aus der MCP/CLI-Liste dienen nur der
+  Einordnung und zaehlen nicht als Abdeckung.
+- Der Loesungsentwurf muss zur konkreten Anforderung passen (Verfahren, Schwellen, Sonderfaelle wie
+  fehlende oder fehlerhafte Werte) und so genau sein, dass danach programmiert und unabhaengig
+  getestet werden kann. Lege Namen und Bedeutung aller Ausgabe-Schluessel exakt fest.
+
+Antworte ausschliesslich mit einem JSON-Objekt mit genau diesen Schluesseln:
+"verstaendnis" (string: was der Nutzer erreichen will, in eigenen Worten),
+"machbar" (boolean), "ablehnungsgrund" (string, leer wenn machbar),
+"abgedeckt_durch" (string oder null), "abdeckung_begruendung" (string),
+"faehigkeitsluecke" (string: was HERMES heute konkret fehlt),
+"cap_id" (string, Form bereich.name, nur a-z, 0-9, Unterstrich),
+"name" (string, kurzer deutscher Name),
+"nutzen" (string: praktischer Nutzen im Alltag des Nutzers),
+"loesungsentwurf" (Liste von strings: Verfahren Schritt fuer Schritt),
+"eingabeformat" (string: genaues Format von input_text),
+"parameter" (Liste von Objekten mit "name", "typ" (string|integer|float|boolean), "beschreibung", "standard"),
+"ausgabeformat" (string: alle Schluessel der Rueckgabe mit Typ und Bedeutung),
+"akzeptanzkriterien" (Liste von strings: pruefbare Kriterien inkl. Randfaelle),
+"beispiel_eingabe" (string: kleines realistisches input_text),
+"beispiel_parameter" (Objekt)."""
+
+_SYS_CODE = """Du bist Softwareentwickler der HERMES Capability Expansion. Schreibe den vollstaendigen
+Python-Code fuer die unten spezifizierte Faehigkeit. Der Code wird automatisch statisch geprueft und
+in einer Sandbox gegen unabhaengig geschriebene Tests ausgefuehrt, die nur die Spezifikation kennen.
+Halte dich deshalb exakt an Eingabeformat, Ausgabeformat (Schluesselnamen!) und Akzeptanzkriterien.
+
+""" + _FRAME + """
+
+Weitere Regeln:
+- Robuste Verarbeitung: leere Eingabe, fehlende Werte, fehlerhafte Zeilen, falsche Parametertypen.
+- Verstaendliche deutsche Texte in erklaerenden Ausgabefeldern.
+- Kein Code auf Modulebene ausser Importen, Konstanten und Funktionsdefinitionen.
+
+Antworte mit genau einem ```python-Block, der die komplette Datei enthaelt, ohne weiteren Text."""
+
+_SYS_TESTS = """Du bist unabhaengiger Testentwickler der HERMES Capability Expansion. Du kennst die
+Implementierung NICHT und sollst anhand der urspruenglichen Anforderung und der Spezifikation pruefen,
+ob eine Implementierung die Aufgabe INHALTLICH erfuellt. Die Tests laufen in einer Sandbox.
+
+Schnittstelle der zu pruefenden Faehigkeit: run(input_text: str, params: dict) -> dict.
+Bei unbrauchbarer Eingabe liefert sie {"error": "..."} und loest keine Ausnahme aus; bei gueltiger
+Eingabe enthaelt die Rueckgabe keinen Schluessel "error".
+
+Format der Testdatei:
+- Modulvariable KATEGORIEN = {"test_name": "<kategorie>", ...} fuer JEDEN Test, Kategorien:
+  "normalfall", "grenzfall", "negativfall" (nichts zu finden/melden - keine Falschmeldungen),
+  "fehlerfall" (unbrauchbare Eingabe -> "error").
+- Jeder Test ist eine Funktion test_<name>(run) mit Docstring (was wird geprueft) und assert-Anweisungen
+  mit aussagekraeftiger Meldung.
+- Mindestens 8 Tests: mindestens 3 normalfall, 2 grenzfall, 1 negativfall, 1 fehlerfall.
+
+Qualitaetsregeln:
+- Jeder Test baut seine Eingabe selbst so auf, dass das richtige Ergebnis durch die Konstruktion
+  eindeutig bekannt ist, und prueft den INHALT des Ergebnisses (konkrete Werte, Anzahl, betroffene
+  Eintraege), nicht nur Typen oder das Vorhandensein von Schluesseln.
+- Waehle eindeutige Faelle mit klarem Abstand zu Schwellenwerten; vermeide Grenzfaelle, deren
+  Ergebnis von einer nicht spezifizierten Detailentscheidung abhaengt. Vergleiche Kommazahlen mit
+  Toleranz. Pruefe keine exakten Formulierungen von Erklaerungstexten.
+- Verwende nur Schluessel, Formate und Parameter, die in der Spezifikation stehen.
+- Jeder Test muss scheitern, wenn run() nur {} zurueckgibt. Alle Tests ausser "fehlerfall" muessen
+  scheitern, wenn run() nur {"error": "x"} zurueckgibt.
+- Erlaubte Importe: json, csv, math, statistics, re, datetime, collections, itertools, random
+  (nur mit festem Seed), io, string. Kein Dateizugriff, kein Netzwerk, kein eval/exec/getattr.
+
+Antworte mit genau einem ```python-Block, der die komplette Testdatei enthaelt, ohne weiteren Text."""
+
+_SYS_REPAIR = """Du bist Softwareentwickler der HERMES Capability Expansion. Eine Faehigkeit hat die
+Pruefung nicht bestanden. Du erhaeltst Spezifikation, aktuellen Code, die unabhaengig geschriebenen
+Tests und den echten Fehlerbericht aus der Sandbox.
+
+Analysiere die Ursache. Entscheide ehrlich:
+- Der Code erfuellt die Spezifikation nicht -> korrigiere den Code.
+- Ein Test widerspricht der Spezifikation oder berechnet seine Erwartung falsch -> korrigiere die
+  Testdatei. Tests duerfen NIE abgeschwaecht werden, nur damit der Code besteht; Anzahl, Kategorien
+  und inhaltliche Pruefungen bleiben erhalten.
+
+""" + _FRAME + """
+
+Antwortformat (exakt):
+SCHULD: code   oder   SCHULD: test
+GRUND: <ein bis drei Saetze zur Ursache>
+danach genau ein ```python-Block mit der VOLLSTAENDIGEN korrigierten Datei (Code- oder Testdatei)."""
+
+
+# ── Job store ────────────────────────────────────────────────────────────────
+
+class JobStore:
+    """Jobs as JSON files; survives service restarts."""
+
+    def __init__(self, directory: Path):
+        self.dir = Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._jobs = {}
+        for f in sorted(self.dir.glob("*.json")):
+            try:
+                job = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if job.get("status") in ("running", "queued"):
+                job["status"] = "failed"
+                job["status_reason"] = ("Der Dienst wurde waehrend der Entwicklung neu gestartet. "
+                                        "Der Auftrag wurde nicht abgeschlossen.")
+                job["events"].append({"time": _now(), "type": "ABBRUCH",
+                                      "title": "Durch Neustart des Dienstes abgebrochen", "detail": ""})
+                self._write(job)
+            self._jobs[job["id"]] = job
+
+    def _write(self, job: dict) -> None:
+        tmp = self.dir / (job["id"] + ".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        os.replace(tmp, self.dir / (job["id"] + ".json"))
+
+    def save(self, job: dict) -> None:
+        with self._lock:
+            job["updated_at"] = _now()
+            snapshot = json.loads(json.dumps(job, default=str))
+            self._jobs[job["id"]] = snapshot
+            self._write(snapshot)
+
+    def get(self, job_id: str) -> Optional[dict]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return json.loads(json.dumps(job, default=str)) if job else None
+
+    def list(self) -> list:
+        with self._lock:
+            jobs = [json.loads(json.dumps(j, default=str)) for j in self._jobs.values()]
+        return sorted(jobs, key=lambda j: j["created_at"], reverse=True)
+
+
+# ── Pipeline ─────────────────────────────────────────────────────────────────
+
+class Pipeline:
+    def __init__(self, data_dir, llm: Optional[LLMClient] = None,
+                 sandbox: Optional[SandboxExecutor] = None,
+                 reviewer: Optional[CodexReviewer] = None,
+                 source_root: Optional[Path] = None):
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.caps_dir = self.data_dir / "capabilities"
+        self.caps_dir.mkdir(exist_ok=True)
+        self.jobs = JobStore(self.data_dir / "jobs")
+        self.store = CapabilityStore(str(self.data_dir / "registry.json"))
+        self.audit = AuditLog(str(self.data_dir / "audit.jsonl"))
+        if not self.audit.log_path.exists() or self.audit.log_path.stat().st_size == 0:
+            self.audit.initialize()
+        self.llm = llm or LLMClient()
+        self.sandbox = sandbox or SandboxExecutor()
+        self.reviewer = reviewer or CodexReviewer()
+        self.gate = ApprovalGate()
+        self.source_root = Path(source_root) if source_root else Path(__file__).resolve().parents[2]
+        self._worker_lock = threading.Lock()
+        self._audit_lock = threading.Lock()
+
+    # ── small helpers ────────────────────────────────────────────────────────
+
+    def _event(self, job: dict, type_: str, title: str, detail: str = "") -> None:
+        job["events"].append({"time": _now(), "type": type_, "title": title, "detail": detail})
+        self.jobs.save(job)
+
+    def _stage(self, job: dict, stage: str) -> None:
+        job["stage"] = stage
+        job["stage_since"] = _now()
+        self.jobs.save(job)
+
+    def _audit(self, event: str, job: dict, outcome: str, details: Optional[dict] = None) -> None:
+        with self._audit_lock:
+            try:
+                self.audit.append(event, job.get("cap_id") or "_job", job.get("version") or "0",
+                                  "capability_center", outcome,
+                                  {"job_id": job["id"], **(details or {})})
+            except Exception as exc:  # noqa: BLE001 - audit failure must be visible
+                job["events"].append({"time": _now(), "type": "AUDIT_FEHLER",
+                                      "title": "Audit-Eintrag konnte nicht geschrieben werden",
+                                      "detail": f"{type(exc).__name__}: {exc}"})
+
+    def _check_killswitch(self) -> None:
+        enabled, reason = is_capability_expansion_enabled()
+        if not enabled:
+            raise Blocked(f"Kill Switch aktiv: {reason}")
+
+    def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
+        self._check_killswitch()
+        self._stage(job, f"Modell arbeitet: {title}")
+        try:
+            res = self.llm.chat(system, user, purpose=purpose, **kw)
+        except LLMUnavailable as exc:
+            raise Blocked(f"KI-Modell nicht verfuegbar: {exc}") from exc
+        call = {"purpose": purpose, "title": title, **res.evidence()}
+        job["model"]["name"] = res.model
+        job["model"]["calls"].append(call)
+        job["model"]["completion_tokens"] += res.completion_tokens
+        job["model"]["prompt_tokens"] += res.prompt_tokens
+        self._event(job, "MODELL", f"Modellantwort: {title}",
+                    f"{res.model} · {res.prompt_tokens} Eingabe-Token · {res.completion_tokens} "
+                    f"erzeugte Token · {res.duration_s:.1f} s"
+                    + (f" · {res.interruptions}× fuer JARVIS unterbrochen" if res.interruptions else ""))
+        self._audit("llm_call", job, "ok", call)
+        return res
+
+    # ── public API ───────────────────────────────────────────────────────────
+
+    def new_job(self, description: str, acceptance: Optional[str] = None) -> dict:
+        if acceptance and acceptance not in BENCHMARKS:
+            raise ValueError(f"unbekannter Abnahme-Benchmark {acceptance!r}")
+        job = {
+            "id": uuid.uuid4().hex[:8],
+            "description": description,
+            "acceptance": acceptance,
+            "created_at": _now(), "updated_at": _now(),
+            "status": "queued", "status_reason": "",
+            "stage": "Wartet auf Start", "stage_since": _now(),
+            "events": [],
+            "model": {"name": None, "calls": [], "prompt_tokens": 0, "completion_tokens": 0},
+            "spec": None, "cap_id": None, "version": None,
+            "code": None, "code_sha256": None, "code_history": [],
+            "tests_source": None, "test_report": None, "mutation_report": None,
+            "security_check": None, "benchmark": None, "demo": None,
+            "verified": False, "rounds": 0,
+            "review": None, "manifest": None, "manifest_hash": None,
+            "artifacts": None,
+            "approval": {"state": "keine", "verified": False, "detail":
+                         "Noch nicht zur Freigabe vorgelegt."},
+        }
+        self.jobs.save(job)
+        return job
+
+    def start(self, description: str, acceptance: Optional[str] = None) -> dict:
+        job = self.new_job(description, acceptance)
+        threading.Thread(target=self.run, args=(job["id"],), daemon=True).start()
+        return job
+
+    def run(self, job_id: str) -> dict:
+        """Run one job to its end state. Jobs are processed one at a time."""
+        job = self.jobs.get(job_id)
+        with self._worker_lock:
+            job["status"] = "running"
+            self._event(job, "START", "Auftrag angenommen", job["description"])
+            self._audit("job_started", job, "started", {"description": job["description"][:500]})
+            try:
+                self._develop(job)
+            except _Covered as exc:
+                self._finish(job, "covered", str(exc))
+            except Blocked as exc:
+                self._finish(job, "blocked", str(exc))
+            except Failed as exc:
+                self._finish(job, "failed", str(exc))
+            except SandboxRequired as exc:
+                self._finish(job, "blocked", f"Sandbox nicht verfuegbar: {exc}")
+            except Exception:  # noqa: BLE001 - unexpected error is shown, not hidden
+                self._finish(job, "failed", "Interner Fehler der Pipeline:\n" + traceback.format_exc())
+        return job
+
+    def _finish(self, job: dict, status: str, reason: str) -> None:
+        job["status"] = status
+        job["status_reason"] = reason
+        job["stage"] = {"blocked": "Blockiert", "failed": "Fehlgeschlagen",
+                        "review_failed": "Unabhaengige Pruefung nicht bestanden",
+                        "covered": "Bereits vorhanden",
+                        "awaiting_approval": "Wartet auf Freigabe durch Mission Control",
+                        "approved": "Von Mission Control freigegeben"}.get(status, status)
+        job["stage_since"] = _now()
+        titles = {"blocked": "Entwicklung blockiert", "failed": "Entwicklung fehlgeschlagen",
+                  "review_failed": "Nicht an Mission Control uebergeben",
+                  "covered": "Keine Entwicklung noetig",
+                  "awaiting_approval": "Mission Control zur Freigabe vorgelegt"}
+        self._event(job, status.upper(), titles.get(status, status), reason)
+        self._audit("job_finished", job, status, {"reason": reason[:1000]})
+
+    # ── stages ───────────────────────────────────────────────────────────────
+
+    def _develop(self, job: dict) -> None:
+        self._check_killswitch()
+        for pattern, reason in POLICY_BLOCKS:
+            if pattern.search(job["description"]):
+                raise Blocked(f"Sicherheitsregel: {reason}")
+        st = self.llm.status()
+        if not st["available"]:
+            raise Blocked(f"KI-Modell nicht verfuegbar: {st['reason']}. "
+                          "Ohne Modell findet keine Entwicklung statt (kein Ersatzverfahren).")
+        job["model"]["name"] = st["model"]
+        job["model"]["via"] = st.get("via")
+        if not self.sandbox.available():
+            raise Blocked("bwrap-Sandbox ist nicht installiert. Generierter Code wird "
+                          "ausschliesslich in der Sandbox ausgefuehrt - kein Ersatzverfahren.")
+        self._event(job, "BEREIT", "Voraussetzungen geprueft",
+                    f"Modell {st['model']} ueber Mission Control erreichbar · bwrap-Sandbox vorhanden")
+
+        requirement = job["description"]
+        bench_source = None
+        if job["acceptance"]:
+            bench_path = self.source_root / BENCHMARKS[job["acceptance"]]
+            bench_source = bench_path.read_text(encoding="utf-8")
+            contract = ast.literal_eval(next(
+                n.value for n in ast.parse(bench_source).body
+                if isinstance(n, ast.Assign) and n.targets[0].id == "CONTRACT"))
+            requirement = requirement + "\n\n" + contract
+            job["requirement_full"] = requirement
+            self._event(job, "ABNAHME", "Unabhaengiger Abnahme-Benchmark zugeschaltet",
+                        f"Benchmark „{job['acceptance']}“ mit festgelegter Schnittstelle. "
+                        "Das Modell erhaelt nur die Schnittstelle, nicht die Testdaten.")
+
+        spec = self._analyse(job, requirement)
+        code = self._write_code(job, requirement, spec)
+        tests = self._write_tests(job, requirement, spec)
+        code, tests = self._verify_loop(job, requirement, spec, code, tests, bench_source)
+        self._demo(job, spec, code)
+        self._version_and_register(job, spec, code, tests)
+        self._review(job, requirement, spec, bench_source)
+
+    def _existing_capabilities(self) -> list:
+        return [{"id": c.id, "version": c.version, "status": c.status.value,
+                 "beschreibung": c.description[:300]} for c in self.store.list_all()
+                if c.status != CapabilityStatus.REVOKED]
+
+    def _analyse(self, job: dict, requirement: str) -> dict:
+        existing = self._existing_capabilities()
+        gap = GapAnalyzer()
+        interfaces = sorted(set(gap.scan_mcp_coverage()) | set(gap.scan_native_cli()[0]))
+        user = (
+            f"ANFORDERUNG DES NUTZERS:\n{requirement}\n\n"
+            f"CAPABILITY-REGISTER (vorhandene bzw. in Entwicklung befindliche Faehigkeiten):\n"
+            f"{json.dumps(existing, ensure_ascii=False, indent=1) if existing else '(leer)'}\n\n"
+            f"BEKANNTE SCHNITTSTELLEN (MCP/CLI, nur zur Einordnung):\n{', '.join(interfaces)}"
+        )
+        spec = None
+        for attempt in (1, 2):
+            res = self._ask(job, "analyse", "Anforderung verstehen und Loesung entwerfen",
+                            _SYS_ANALYSE, user, json_format=True, max_tokens=6000)
+            spec = extract_json(res.text)
+            problem = self._spec_problem(spec)
+            if not problem:
+                break
+            self._event(job, "ANALYSE_UNGUELTIG", "Analyse des Modells nicht verwertbar", problem)
+            spec = None
+            user += f"\n\nDeine vorige Antwort war nicht verwertbar: {problem}. Antworte nur mit dem JSON-Objekt."
+        if spec is None:
+            raise Failed("Das Modell hat keine verwertbare Anforderungsanalyse geliefert.")
+        job["spec"] = spec
+        self._event(job, "VERSTANDEN", "Anforderung verstanden", spec["verstaendnis"])
+
+        covered = spec.get("abgedeckt_durch")
+        if covered and any(c["id"] == covered for c in existing):
+            job["cap_id"] = covered
+            self._event(job, "ABGEDECKT", f"Bereits abgedeckt durch {covered}",
+                        spec.get("abdeckung_begruendung", ""))
+            raise _Covered(f"Die Anforderung wird bereits durch die Faehigkeit {covered} erfuellt: "
+                           f"{spec.get('abdeckung_begruendung', '')}")
+        if spec["machbar"] is not True:
+            raise Blocked("Nicht als sichere Faehigkeit umsetzbar: "
+                          + (spec.get("ablehnungsgrund") or "keine Begruendung des Modells"))
+        self._event(job, "LUECKE", "Faehigkeitsluecke erkannt", spec["faehigkeitsluecke"])
+        self._event(job, "ENTWURF", f"Loesungsentwurf: {spec['name']} ({spec['cap_id']})",
+                    "\n".join(f"{i}. {s}" for i, s in enumerate(spec["loesungsentwurf"], 1)))
+        job["cap_id"] = spec["cap_id"]
+        return spec
+
+    @staticmethod
+    def _spec_problem(spec) -> str:
+        if not isinstance(spec, dict):
+            return "kein JSON-Objekt"
+        if not isinstance(spec.get("machbar"), bool):
+            return "Feld machbar fehlt oder ist kein boolean"
+        if not isinstance(spec.get("verstaendnis"), str) or not spec["verstaendnis"].strip():
+            return "Feld verstaendnis fehlt"
+        if spec["machbar"] is False or spec.get("abgedeckt_durch"):
+            return ""
+        for key in ("faehigkeitsluecke", "cap_id", "name", "nutzen", "eingabeformat",
+                    "ausgabeformat", "beispiel_eingabe"):
+            if not isinstance(spec.get(key), str) or not spec[key].strip():
+                return f"Feld {key} fehlt oder ist leer"
+        if not re.fullmatch(r"[a-z][a-z0-9_]{1,30}\.[a-z][a-z0-9_]{1,50}", spec["cap_id"]):
+            return "cap_id hat nicht die Form bereich.name"
+        for key in ("loesungsentwurf", "akzeptanzkriterien"):
+            if (not isinstance(spec.get(key), list) or not spec[key]
+                    or not all(isinstance(s, str) for s in spec[key])):
+                return f"Feld {key} muss eine nicht leere Liste von Texten sein"
+        if not isinstance(spec.get("parameter", []), list):
+            return "Feld parameter muss eine Liste sein"
+        if not isinstance(spec.get("beispiel_parameter", {}), dict):
+            return "Feld beispiel_parameter muss ein Objekt sein"
+        return ""
+
+    @staticmethod
+    def _spec_text(requirement: str, spec: dict) -> str:
+        keys = ("verstaendnis", "name", "loesungsentwurf", "eingabeformat", "parameter",
+                "ausgabeformat", "akzeptanzkriterien", "beispiel_eingabe", "beispiel_parameter")
+        return (f"URSPRUENGLICHE ANFORDERUNG:\n{requirement}\n\nSPEZIFIKATION:\n"
+                + json.dumps({k: spec.get(k) for k in keys}, ensure_ascii=False, indent=1))
+
+    def _checked_source(self, job: dict, text: str, what: str, require_run: bool):
+        """Extract + statically check model output. Returns (source|None, problem)."""
+        source = extract_python(text)
+        if source is None:
+            return None, "Antwort enthielt keinen verwertbaren Python-Block"
+        chk = check_code(source, require_run=require_run)
+        if not chk.ok:
+            return None, "Statische Sicherheitspruefung: " + "; ".join(chk.violations[:8])
+        return source, ""
+
+    def _write_code(self, job: dict, requirement: str, spec: dict) -> str:
+        user = self._spec_text(requirement, spec)
+        problem = ""
+        for attempt in (1, 2, 3):
+            res = self._ask(job, "code", "Programmcode schreiben", _SYS_CODE,
+                            user + (f"\n\nDein voriger Versuch wurde abgelehnt: {problem}" if problem else ""),
+                            max_tokens=12000)
+            code, problem = self._checked_source(job, res.text, "Code", True)
+            if code:
+                self._set_code(job, code, "Erster Entwurf des Modells")
+                return code
+            self._event(job, "CODE_ABGELEHNT", "Generierter Code abgelehnt", problem)
+        raise Failed(f"Das Modell hat keinen zulaessigen Code geliefert: {problem}")
+
+    def _set_code(self, job: dict, code: str, note: str) -> None:
+        chk = check_code(code)
+        job["code"] = code
+        job["code_sha256"] = _sha256(code)
+        job["security_check"] = {
+            "ok": chk.ok, "imports": sorted(set(chk.imports)), "lines": chk.lines,
+            "functions": chk.functions,
+            "rules": "nur erlaubte Standardbibliothek, kein open/eval/exec/getattr, keine Dunder-Zugriffe",
+        }
+        job["code_history"].append({"time": _now(), "sha256": job["code_sha256"],
+                                    "lines": chk.lines, "note": note})
+        self._event(job, "CODE", f"Code erzeugt ({chk.lines} Zeilen)",
+                    f"{note} · Funktionen: {', '.join(chk.functions)} · Importe: "
+                    f"{', '.join(sorted(set(chk.imports))) or 'keine'} · statische Sicherheitspruefung bestanden "
+                    f"· SHA-256 {job['code_sha256'][:16]}…")
+        self._audit("code_generated", job, "ok", {"sha256": job["code_sha256"], "lines": chk.lines})
+
+    def _tests_problem(self, tests: str) -> str:
+        names, cats = read_test_categories(tests)
+        if len(names) < MIN_TESTS:
+            return f"nur {len(names)} Tests, mindestens {MIN_TESTS} erforderlich"
+        missing = [n for n in names if cats.get(n) not in CATEGORIES]
+        if missing:
+            return "Tests ohne gueltige Kategorie in KATEGORIEN: " + ", ".join(missing[:6])
+        for cat in CATEGORIES:
+            if not any(cats[n] == cat for n in names):
+                return f"kein Test der Kategorie {cat}"
+        return ""
+
+    def _mutation_check(self, job: dict, tests: str) -> tuple:
+        """Tests must fail against stubs. Returns (ok, report, problem)."""
+        _, cats = read_test_categories(tests)
+        report, vacuous = {}, []
+        for stub in ("stub_empty", "stub_error"):
+            self._stage(job, f"Sandbox: Tests gegen Leerimplementierung {stub}")
+            sb = self.sandbox.run_tests("def run(input_text, params):\n    return {}\n", tests, stub)
+            results = (sb.get("result") or {}).get("tests")
+            if results is None:
+                return False, report, ("Testdatei laesst sich in der Sandbox nicht laden: "
+                                       + str(sb.get("error") or (sb.get("result") or {}).get("error")))
+            wrongly = [t["name"] for t in results if t["passed"]
+                       and not (stub == "stub_error" and cats.get(t["name"]) == "fehlerfall")]
+            report[stub] = {"tests": len(results), "faelschlich_bestanden": wrongly}
+            vacuous += [f"{n} (besteht gegen {stub})" for n in wrongly]
+        if vacuous:
+            return False, report, ("Tests ohne Aussagekraft - sie bestehen auch ohne echte "
+                                   "Implementierung: " + ", ".join(vacuous[:8]))
+        return True, report, ""
+
+    def _accept_tests(self, job: dict, tests_text: str) -> tuple:
+        """Full validity check of a model-written test file. Returns (source|None, problem)."""
+        tests, problem = self._checked_source(job, tests_text, "Tests", False)
+        if not tests:
+            return None, problem
+        problem = self._tests_problem(tests)
+        if problem:
+            return None, problem
+        ok, report, problem = self._mutation_check(job, tests)
+        if not ok:
+            return None, problem
+        job["mutation_report"] = report
+        return tests, ""
+
+    def _write_tests(self, job: dict, requirement: str, spec: dict) -> str:
+        user = self._spec_text(requirement, spec)
+        problem = ""
+        for attempt in range(1, MAX_TEST_REGENERATIONS + 2):
+            res = self._ask(job, "tests", "Unabhaengige Tests schreiben (ohne Kenntnis des Codes)",
+                            _SYS_TESTS,
+                            user + (f"\n\nDeine vorige Testdatei wurde abgelehnt: {problem}" if problem else ""),
+                            max_tokens=12000)
+            tests, problem = self._accept_tests(job, res.text)
+            if tests:
+                names, cats = read_test_categories(tests)
+                job["tests_source"] = tests
+                self._event(job, "TESTS", f"{len(names)} unabhaengige Tests erzeugt",
+                            "Kategorien: " + ", ".join(
+                                f"{sum(1 for n in names if cats[n] == c)}× {c}" for c in CATEGORIES)
+                            + " · Aussagekraft belegt: alle Tests scheitern gegen eine Leerimplementierung")
+                return tests
+            self._event(job, "TESTS_ABGELEHNT", "Testdatei abgelehnt", problem)
+        raise Failed(f"Das Modell hat keine aussagekraeftigen Tests geliefert: {problem}")
+
+    def _run_tests(self, job: dict, code: str, tests: str) -> tuple:
+        """Returns (all_passed, report, feedback)."""
+        self._stage(job, "Sandbox: Tests laufen")
+        sb = self.sandbox.run_tests(code, tests)
+        result = sb.get("result") or {}
+        report = {"sandbox": {k: sb[k] for k in ("sandbox", "network", "returncode", "duration_s")},
+                  "tests": result.get("tests"), "error": sb.get("error") or result.get("error")}
+        if report["tests"] is None:
+            return False, report, ("Code oder Tests liessen sich in der Sandbox nicht ausfuehren: "
+                                   f"{report['error']}\n{sb.get('stderr', '')[-600:]}")
+        failed = [t for t in report["tests"] if not t["passed"]]
+        report["passed"] = len(report["tests"]) - len(failed)
+        report["failed"] = len(failed)
+        feedback = "\n".join(f"- {t['name']} [{t['kategorie']}] ({t['doc']}): {t['detail']}"
+                             for t in failed)
+        return not failed, report, feedback
+
+    def _run_benchmark(self, job: dict, code: str, bench_source: str) -> tuple:
+        self._stage(job, "Sandbox: unabhaengiger Abnahme-Benchmark laeuft")
+        sb = self.sandbox.run_benchmark(code, "bench_" + job["acceptance"], bench_source)
+        result = sb.get("result") or {}
+        bench = result.get("benchmark")
+        if bench is None:
+            err = sb.get("error") or result.get("error")
+            job["benchmark"] = {"passed": False, "fehler": err}
+            return False, f"Benchmark nicht ausfuehrbar: {err}"
+        job["benchmark"] = bench
+        if bench.get("passed"):
+            return True, ""
+        failed = [k for k, v in bench["kriterien"].items() if not v]
+        return False, ("Unabhaengiger Abnahme-Benchmark nicht bestanden. Verletzte Kriterien: "
+                       + ", ".join(failed) + "\nKennzahlen je Szenario (Daten sind dir nicht bekannt):\n"
+                       + json.dumps(bench["szenarien"], ensure_ascii=False))
+
+    def _verify_loop(self, job, requirement, spec, code, tests, bench_source,
+                     extra_feedback: str = "") -> tuple:
+        test_revisions = 0
+        feedback, stage = extra_feedback, "review" if extra_feedback else ""
+        for rnd in range(1, MAX_VERIFY_ROUNDS + 1):
+            self._check_killswitch()
+            if not feedback:
+                job["rounds"] += 1
+                ok, report, feedback = self._run_tests(job, code, tests)
+                job["test_report"] = report
+                stage = "tests"
+                if ok:
+                    self._event(job, "TESTS_BESTANDEN",
+                                f"Sandbox-Test bestanden: {report['passed']} von {len(report['tests'])}",
+                                f"bwrap, Netzwerk getrennt, {report['sandbox']['duration_s']} s")
+                    self._audit("sandbox_test", job, "passed", {"passed": report["passed"]})
+                    feedback = ""
+                    if bench_source:
+                        b_ok, feedback = self._run_benchmark(job, code, bench_source)
+                        stage = "benchmark"
+                        b = job["benchmark"]
+                        summary = (f"Recall grosse Spitzen {b.get('recall_grosse_spitzen')} · Precision "
+                                   f"{b.get('precision')} · falsch positiv {b.get('falsch_positiv_gesamt')} · "
+                                   f"falsch negativ {b.get('falsch_negativ_gross')}"
+                                   if "kriterien" in b else str(b.get("fehler")))
+                        self._event(job, "BENCHMARK_OK" if b_ok else "BENCHMARK_FEHLER",
+                                    "Unabhaengiger Abnahme-Benchmark "
+                                    + ("bestanden" if b_ok else "nicht bestanden"), summary)
+                        self._audit("benchmark", job, "passed" if b_ok else "failed", {})
+                    if not feedback:
+                        job["verified"] = True
+                        self.jobs.save(job)
+                        return code, tests
+                else:
+                    n_total = len(report["tests"]) if report.get("tests") else 0
+                    self._event(job, "TESTS_FEHLER",
+                                f"Sandbox-Test nicht bestanden ({report.get('failed', '?')} von {n_total} fehlgeschlagen)"
+                                if n_total else "Sandbox-Lauf fehlgeschlagen", feedback[:1500])
+                    self._audit("sandbox_test", job, "failed", {"failed": report.get("failed")})
+            if rnd == MAX_VERIFY_ROUNDS:
+                break
+            # ── model repair from the real failure output ──
+            user = (self._spec_text(requirement, spec)
+                    + f"\n\nAKTUELLER CODE (capability.py):\n```python\n{code}```"
+                    + f"\n\nTESTDATEI (tests.py):\n```python\n{tests}```"
+                    + f"\n\nFEHLERBERICHT ({stage}):\n{feedback}")
+            if stage != "tests" or test_revisions >= MAX_TEST_REVISIONS:
+                user += "\n\nHinweis: In dieser Runde ist nur eine Korrektur des CODES zulaessig (SCHULD: code)."
+            res = self._ask(job, "reparatur", f"Fehler analysieren und korrigieren (Runde {rnd})",
+                            _SYS_REPAIR, user, max_tokens=12000, temperature=0.3)
+            blame = re.search(r"SCHULD:\s*(code|test)", res.text, re.I)
+            reason = re.search(r"GRUND:\s*(.+)", res.text)
+            reason = reason.group(1).strip()[:600] if reason else "(keine Begruendung)"
+            fix_tests = bool(blame and blame.group(1).lower() == "test"
+                             and stage == "tests" and test_revisions < MAX_TEST_REVISIONS)
+            if fix_tests:
+                new_tests, problem = self._accept_tests(job, res.text)
+                old_n = len(read_test_categories(tests)[0])
+                if new_tests and len(read_test_categories(new_tests)[0]) < old_n:
+                    new_tests, problem = None, "Testanzahl wurde verringert"
+                if new_tests:
+                    tests = new_tests
+                    test_revisions += 1
+                    job["tests_source"] = tests
+                    self._event(job, "TEST_KORRIGIERT", "Modell hat einen Test korrigiert",
+                                f"Begruendung: {reason} · Aussagekraft erneut belegt (Leerimplementierung scheitert)")
+                else:
+                    self._event(job, "TESTKORREKTUR_ABGELEHNT", "Testkorrektur abgelehnt", problem)
+            else:
+                new_code, problem = self._checked_source(job, res.text, "Code", True)
+                if new_code and new_code != code:
+                    code = new_code
+                    self._set_code(job, code, f"Korrektur Runde {rnd}: {reason}")
+                else:
+                    self._event(job, "KORREKTUR_ABGELEHNT", "Korrektur nicht verwertbar",
+                                problem or "Modell lieferte unveraenderten Code")
+            feedback = ""
+        job["verified"] = False
+        raise Failed(
+            f"Nach {MAX_VERIFY_ROUNDS} Pruefrunden erfuellt der Code die Anforderung nicht "
+            f"(letzter Stand: {stage}). Die Faehigkeit wird nicht registriert und nicht vorgelegt.")
+
+    def _demo(self, job: dict, spec: dict, code: str) -> None:
+        self._stage(job, "Sandbox: Probelauf mit Beispieldaten")
+        params = spec.get("beispiel_parameter") if isinstance(spec.get("beispiel_parameter"), dict) else {}
+        sb = self.sandbox.run_capability(code, spec["beispiel_eingabe"], params)
+        result = sb.get("result") or {}
+        job["demo"] = {"input": spec["beispiel_eingabe"], "params": params,
+                       "ok": bool(result.get("ok")), "output": result.get("output"),
+                       "error": sb.get("error") or result.get("error"),
+                       "duration_s": sb.get("duration_s")}
+        self._event(job, "PROBELAUF", "Probelauf mit Beispieldaten in der Sandbox",
+                    json.dumps(result.get("output"), ensure_ascii=False, indent=1)[:1500]
+                    if result.get("ok") else f"Fehler: {job['demo']['error']}")
+
+    def _next_version(self, cap_id: str) -> str:
+        minors = [int(c.version.split(".")[1]) for c in self.store.list_all()
+                  if c.id == cap_id and re.fullmatch(r"0\.\d+\.0", c.version)]
+        return f"0.{max(minors) + 1 if minors else 1}.0"
+
+    def _write_artifacts(self, job: dict) -> Path:
+        target = self.caps_dir / job["cap_id"] / job["version"]
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "capability.py").write_text(job["code"], encoding="utf-8")
+        (target / "tests.py").write_text(job["tests_source"], encoding="utf-8")
+        (target / "spec.json").write_text(
+            json.dumps(job["spec"], ensure_ascii=False, indent=1), encoding="utf-8")
+        (target / "report.json").write_text(json.dumps({
+            "job_id": job["id"], "anforderung": job["description"], "modell": job["model"],
+            "code_sha256": job["code_sha256"], "test_report": job["test_report"],
+            "mutation_report": job["mutation_report"], "benchmark": job["benchmark"],
+            "review": job["review"],
+        }, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        return target
+
+    def _git_commit(self, job: dict, message: str) -> Optional[str]:
+        git = shutil.which("git")
+        if not git:
+            return None
+        base = [git, "-C", str(self.caps_dir), "-c", "user.name=HERMES Capability Center",
+                "-c", "user.email=hermes-capability-center@localhost", "-c", "commit.gpgsign=false"]
+        try:
+            if not (self.caps_dir / ".git").exists():
+                subprocess.run(base + ["init", "-q"], check=True, capture_output=True, timeout=20)
+            subprocess.run(base + ["add", "-A"], check=True, capture_output=True, timeout=20)
+            subprocess.run(base + ["commit", "-q", "--allow-empty", "-m", message],
+                           check=True, capture_output=True, timeout=20)
+            out = subprocess.run(base + ["rev-parse", "--short", "HEAD"], check=True,
+                                 capture_output=True, text=True, timeout=20)
+            return out.stdout.strip()
+        except (subprocess.SubprocessError, OSError) as exc:
+            self._event(job, "VERSIONIERUNG_FEHLER", "Git-Versionierung fehlgeschlagen",
+                        f"{type(exc).__name__}: {exc}")
+            return None
+
+    def _version_and_register(self, job: dict, spec: dict, code: str, tests: str) -> None:
+        self._stage(job, "Versionieren und registrieren")
+        job["version"] = self._next_version(job["cap_id"])
+        target = self._write_artifacts(job)
+        rel = f"{job['cap_id']}/{job['version']}/capability.py"
+        types = {"string": "string", "integer": "integer", "float": "float", "boolean": "boolean"}
+        params = []
+        for p in spec.get("parameter") or []:
+            if isinstance(p, dict) and isinstance(p.get("name"), str):
+                params.append(ParameterDef(
+                    name=p["name"], type=types.get(str(p.get("typ")), "string"),
+                    description=str(p.get("beschreibung", "")), required=False,
+                    default=p.get("standard")))
+        cap = CapabilityDefinition(
+            id=job["cap_id"], name=spec["name"], version=job["version"],
+            description=spec["verstaendnis"], status=CapabilityStatus.DRAFT,
+            parameters=params, side_effects=[],
+            permissions=PermissionSet(file_read=[], file_write=[], network=False,
+                                      subprocess=False, env_vars=[]),
+            resource_limits=SANDBOX_LIMITS, bwrap_policy=SANDBOX_POLICY,
+            implementation=ImplementationRef(kind="python_function", module_or_command=rel,
+                                             entrypoint="run", code_sha256=job["code_sha256"]),
+        )
+        self.store.add(cap)
+        commit = self._git_commit(job, f"{job['cap_id']}@{job['version']} (Auftrag {job['id']})")
+        job["artifacts"] = {"path": str(target), "git_commit": commit}
+        job["manifest"] = self.gate.generate_manifest(cap)
+        job["manifest_hash"] = self.gate.manifest_hash(cap)
+        self._event(job, "REGISTRIERT", f"Version {job['version']} gespeichert und als Entwurf registriert",
+                    f"{rel} · SHA-256 {job['code_sha256'][:16]}… · "
+                    + (f"Git-Commit {commit}" if commit else "ohne Git-Commit")
+                    + " · Status DRAFT · Rechte: kein Netzwerk, keine Dateien, keine Prozesse")
+        self._audit("registered", job, "draft", {"sha256": job["code_sha256"], "git": commit})
+
+    def _review(self, job: dict, requirement: str, spec: dict, bench_source) -> None:
+        for n in range(1, MAX_REVIEWS + 1):
+            self._check_killswitch()
+            self._stage(job, "Unabhaengige Pruefung durch Codex laeuft")
+            reports = {"test_report": job["test_report"], "mutation_report": job["mutation_report"],
+                       "benchmark": job["benchmark"], "security_check": job["security_check"],
+                       "probelauf": job["demo"]}
+            review = self.reviewer.review(requirement, spec, job["code"], job["tests_source"], reports)
+            review["code_sha256"] = job["code_sha256"]
+            review["time"] = _now()
+            job["review"] = review
+            self._audit("codex_review", job, "passed" if review["passed"] else "not_passed",
+                        {"available": review["available"], "error": review["error"][:300]})
+            if not review["available"]:
+                self._write_artifacts(job)
+                self._event(job, "PRUEFUNG_FEHLT", "Unabhaengige Pruefung nicht verfuegbar", review["error"])
+                raise Blocked("Die unabhaengige Codex-Pruefung war nicht verfuegbar: "
+                              f"{review['error']}. Ohne unabhaengige Pruefung wird nichts an "
+                              "Mission Control uebergeben. Die Faehigkeit bleibt Entwurf.")
+            v = review["verdict"]
+            findings = "\n".join(f"[{b.get('schwere')}] {b.get('text')}" for b in v.get("befunde", []))
+            if review["passed"]:
+                self._event(job, "PRUEFUNG_BESTANDEN", "Unabhaengige Codex-Pruefung bestanden",
+                            v.get("begruendung", "") + ("\n" + findings if findings else ""))
+                break
+            self._event(job, "PRUEFUNG_NICHT_BESTANDEN", "Unabhaengige Codex-Pruefung nicht bestanden",
+                        v.get("begruendung", "") + ("\n" + findings if findings else "")
+                        + ("\nSicherheitsbedenken: " + "; ".join(v["sicherheitsbedenken"])
+                           if v.get("sicherheitsbedenken") else ""))
+            if n == MAX_REVIEWS:
+                self._write_artifacts(job)
+                self._finish(job, "review_failed",
+                             "Der unabhaengige Pruefer (Codex) hat die Faehigkeit nicht bestanden: "
+                             + v.get("begruendung", "") + " Sie bleibt Entwurf und wird Mission "
+                             "Control nicht vorgelegt.")
+                return
+            # one repair cycle driven by the reviewer's findings, then a new version
+            feedback = ("Befunde des unabhaengigen Pruefers (Codex):\n" + v.get("begruendung", "")
+                        + "\n" + findings)
+            code, tests = self._verify_loop(job, requirement, spec, job["code"], job["tests_source"],
+                                            bench_source, extra_feedback=feedback)
+            self._demo(job, spec, code)
+            self._version_and_register(job, spec, code, tests)
+
+        self._write_artifacts(job)
+        self._git_commit(job, f"{job['cap_id']}@{job['version']} Pruefbericht (Auftrag {job['id']})")
+        self.store.update_status(job["cap_id"], job["version"], CapabilityStatus.PENDING_REVIEW,
+                                 actor="hermes")
+        shadow, _ = is_shadow_mode_enabled()
+        job["approval"] = {"state": "wartet", "verified": False, "detail":
+                           "Wartet auf Ed25519-Signatur von Mission Control."}
+        self._finish(job, "awaiting_approval",
+                     "Entwicklung, Sandbox-Tests und unabhaengige Pruefung abgeschlossen. "
+                     "Status PENDING_REVIEW. Nur Mission Control kann freigeben."
+                     + (" Shadow-Modus aktiv: auch nach Freigabe keine produktive Ausfuehrung."
+                        if shadow else ""))
+
+    # ── demo and approval (called from the HTTP layer) ───────────────────────
+
+    def _stored_code(self, job: dict) -> tuple:
+        """Code from the versioned artefact, integrity-checked. Returns (code|None, problem)."""
+        if not job.get("verified") or not job.get("artifacts"):
+            return None, "Fuer diesen Auftrag gibt es keinen geprueften Code."
+        path = Path(job["artifacts"]["path"]) / "capability.py"
+        try:
+            code = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return None, f"Artefakt nicht lesbar: {exc}"
+        if _sha256(code) != job["code_sha256"]:
+            return None, "Integritaetsfehler: gespeicherter Code weicht vom geprueften Code ab."
+        return code, ""
+
+    def demo(self, job_id: str, input_text: str, params: dict) -> dict:
+        enabled, reason = is_capability_expansion_enabled()
+        if not enabled:
+            return {"ok": False, "error": f"Kill Switch aktiv: {reason}"}
+        job = self.jobs.get(job_id)
+        if not job:
+            return {"ok": False, "error": "Auftrag nicht gefunden"}
+        code, problem = self._stored_code(job)
+        if code is None:
+            return {"ok": False, "error": problem}
+        if not isinstance(input_text, str) or len(input_text) > 500_000:
+            return {"ok": False, "error": "Eingabe fehlt oder ist zu gross (max. 500 000 Zeichen)"}
+        if not isinstance(params, dict):
+            return {"ok": False, "error": "Parameter muessen ein JSON-Objekt sein"}
+        try:
+            sb = self.sandbox.run_capability(code, input_text, params)
+        except SandboxRequired as exc:
+            return {"ok": False, "error": f"Sandbox nicht verfuegbar: {exc}"}
+        result = sb.get("result") or {}
+        self._audit("demo_run", job, "ok" if result.get("ok") else "error", {})
+        return {"ok": bool(result.get("ok")), "output": result.get("output"),
+                "error": sb.get("error") or result.get("error"),
+                "sandbox": {k: sb[k] for k in ("sandbox", "network", "returncode", "duration_s")},
+                "hinweis": "Probelauf in der DEV-Sandbox, keine produktive Ausfuehrung."}
+
+    @staticmethod
+    def mc_public_key() -> Optional[bytes]:
+        raw = os.environ.get("HERMES_MC_PUBLIC_KEY", "").strip()
+        key_file = os.environ.get("HERMES_MC_PUBLIC_KEY_FILE", "").strip()
+        if not raw and key_file:
+            try:
+                raw = Path(key_file).read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
+        try:
+            key = bytes.fromhex(raw)
+        except ValueError:
+            return None
+        return key if len(key) == 32 else None
+
+    def approve(self, job_id: str, approved_at: str, token: str, notes: str = "") -> tuple:
+        """Fail-closed Mission Control approval. Returns (http_status, body)."""
+        job = self.jobs.get(job_id)
+        if not job:
+            return 404, {"ok": False, "error": "Auftrag nicht gefunden"}
+
+        def refuse(status: int, reason: str) -> tuple:
+            job["approval"] = {**job["approval"], "verified": False,
+                               "last_attempt": _now(), "last_refusal": reason}
+            self._event(job, "FREIGABE_ABGELEHNT", "Freigabeversuch abgelehnt", reason)
+            self._audit("approval_attempt", job, "refused", {"reason": reason})
+            return status, {"ok": False, "error": reason}
+
+        if job["status"] in ("queued", "running"):
+            return 409, {"ok": False, "error": "Auftrag ist noch in Entwicklung - keine Freigabe moeglich."}
+        enabled, ks = is_capability_expansion_enabled()
+        if not enabled:
+            return refuse(423, f"Kill Switch aktiv: {ks}")
+        if job["status"] != "awaiting_approval":
+            return refuse(409, "Dieser Auftrag liegt Mission Control nicht zur Freigabe vor "
+                               f"(Status: {job['status']}).")
+        code, problem = self._stored_code(job)
+        if code is None:
+            return refuse(409, problem)
+        try:
+            cap = self.store.get(job["cap_id"], job["version"])
+        except Exception as exc:  # noqa: BLE001
+            return refuse(409, f"Registereintrag nicht lesbar: {exc}")
+        if (cap.status != CapabilityStatus.PENDING_REVIEW or not cap.implementation
+                or cap.implementation.code_sha256 != job["code_sha256"]):
+            return refuse(409, "Registereintrag passt nicht zum geprueften Code oder ist nicht PENDING_REVIEW.")
+        ok, reason = self.gate.verify_approval(cap, token, approved_at, self.mc_public_key())
+        if not ok:
+            return refuse(403, reason)
+        record = ApprovalRecord(approved_by="mission_control", approved_at=approved_at,
+                                approval_token=token, manifest_hash=self.gate.manifest_hash(cap),
+                                notes=str(notes)[:1000], signature_algorithm="ed25519")
+        self.store.update_status(cap.id, cap.version, CapabilityStatus.APPROVED,
+                                 approval=record, actor="mission_control")
+        shadow, _ = is_shadow_mode_enabled()
+        job["approval"] = {"state": "freigegeben", "verified": True, "approved_at": approved_at,
+                           "detail": "Ed25519-Signatur von Mission Control gueltig."}
+        job["status"] = "approved"
+        note = ("Signatur gueltig, Status APPROVED. Eine Aktivierung findet hier nicht statt"
+                + (" - Shadow-Modus aktiv, Ausfuehrung bleibt gesperrt." if shadow else "."))
+        job["status_reason"] = note
+        job["stage"] = "Von Mission Control freigegeben"
+        self._event(job, "FREIGEGEBEN", "Von Mission Control kryptografisch freigegeben", note)
+        self._audit("approval_attempt", job, "approved", {"approved_at": approved_at})
+        return 200, {"ok": True, "status": "approved", "hinweis": note}

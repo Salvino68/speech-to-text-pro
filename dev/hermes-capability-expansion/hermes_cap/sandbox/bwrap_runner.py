@@ -217,9 +217,14 @@ class BwrapRunner:
         resource_limits: ResourceLimits,
         env: Optional[dict] = None,
         workdir: Optional[str] = None,
+        enforce_rlimits: bool = False,
     ) -> dict:
         """
         Run cmd_args inside a bwrap sandbox.
+
+        enforce_rlimits=True additionally applies kernel resource limits
+        (CPU seconds, address space, file size) from resource_limits to the
+        sandboxed process tree. Used for model-generated code.
 
         Returns: {"stdout": str, "stderr": str, "returncode": int}
 
@@ -254,13 +259,27 @@ class BwrapRunner:
             if env:
                 safe_env.update(env)
 
+            preexec = None
+            if enforce_rlimits:
+                cpu = max(1, int(resource_limits.max_cpu_seconds))
+                mem = int(resource_limits.max_memory_mb) * 1024 * 1024
+
+                def preexec():  # runs in the child before exec; limits are inherited
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
+                    resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024,) * 2)
+                    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
             result = subprocess.run(
                 bwrap_args,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=resource_limits.timeout_seconds,
                 env=safe_env,
                 cwd=effective_workdir,
+                preexec_fn=preexec,
             )
 
             total_output = len(result.stdout.encode()) + len(result.stderr.encode())

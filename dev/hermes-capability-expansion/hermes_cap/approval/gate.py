@@ -13,6 +13,7 @@ Security model (F-01 fix):
 import hashlib
 import json
 from datetime import datetime, timezone
+from typing import Optional
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -116,6 +117,12 @@ class ApprovalGate:
             "implementation_command": (
                 cap.implementation.module_or_command if cap.implementation else None
             ),
+            "implementation_entrypoint": (
+                cap.implementation.entrypoint if cap.implementation else None
+            ),
+            "implementation_code_sha256": (
+                cap.implementation.code_sha256 if cap.implementation else None
+            ),
         }
 
     def manifest_hash(self, cap: CapabilityDefinition) -> str:
@@ -141,6 +148,12 @@ class ApprovalGate:
             "implementation_kind": m["implementation_kind"],
             "implementation_command": m["implementation_command"],
         }
+        # Bind the approval to the exact source code whenever a code hash is
+        # recorded. (Key only added when present so that manifests of
+        # capabilities without a code hash keep their previous hash.)
+        if m["implementation_code_sha256"]:
+            hashable["implementation_entrypoint"] = m["implementation_entrypoint"]
+            hashable["implementation_code_sha256"] = m["implementation_code_sha256"]
         canonical = json.dumps(hashable, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
@@ -197,6 +210,50 @@ class ApprovalGate:
             return True
         except (InvalidSignature, ValueError, Exception):
             return False
+
+    def verify_approval(
+        self,
+        cap: CapabilityDefinition,
+        token: str,
+        approved_at: str,
+        public_key_bytes: Optional[bytes],
+    ) -> tuple[bool, str]:
+        """
+        Fail-closed check of a Mission Control approval for ``cap``.
+
+        Returns (True, "ok") only if a 32-byte MC public key is configured AND
+        the token is a valid Ed25519 signature over
+        cap_id|version|approved_at|manifest_hash, where manifest_hash is
+        re-computed here from the stored definition. There is no format-only
+        acceptance and no fallback of any kind.
+        """
+        if not public_key_bytes or len(public_key_bytes) != 32:
+            return False, (
+                "kein gueltiger oeffentlicher Mission-Control-Schluessel konfiguriert "
+                "- kryptografische Freigabe wird verweigert"
+            )
+        if not isinstance(token, str) or len(token) != 128:
+            return False, "Signatur muss aus 128 Hex-Zeichen bestehen (Ed25519)"
+        try:
+            bytes.fromhex(token)
+        except ValueError:
+            return False, "Signatur ist kein gueltiges Hex"
+        try:
+            ts = datetime.fromisoformat(approved_at.replace("Z", "+00:00"))
+        except (ValueError, AttributeError):
+            return False, "approved_at ist kein gueltiger ISO-Zeitstempel"
+        if ts.tzinfo is None:
+            return False, "approved_at braucht eine Zeitzone (UTC, Suffix Z)"
+        if (ts - datetime.now(timezone.utc)).total_seconds() > 300:
+            return False, "approved_at liegt in der Zukunft"
+        if not self.verify_signature(
+            token, cap.id, cap.version, approved_at, self.manifest_hash(cap), public_key_bytes
+        ):
+            return False, (
+                "Ed25519-Signatur ungueltig - falscher Schluessel, falscher Zeitstempel "
+                "oder die Faehigkeit wurde seit der Signatur veraendert"
+            )
+        return True, "ok"
 
     def can_execute(
         self, cap: CapabilityDefinition, public_key_bytes: bytes

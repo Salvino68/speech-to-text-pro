@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HERMES Entwicklungszentrum</title>
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--line:#d9dde3;--text:#1c2330;--muted:#5d6878;--accent:#1f5fd0;
+--ok:#1a7f4b;--okbg:#e6f4ec;--bad:#b3261e;--badbg:#fbe9e7;--warn:#9a5b00;--warnbg:#fff3d6;
+--info:#1f5fd0;--infobg:#e8f0fd;--code:#f0f2f5}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1318;--card:#181e26;--line:#2c3542;--text:#e4e8ee;
+--muted:#97a3b4;--accent:#6ea4ff;--ok:#4cc38a;--okbg:#12301f;--bad:#ff8a80;--badbg:#3a1614;
+--warn:#f2b84b;--warnbg:#3a2c0c;--info:#6ea4ff;--infobg:#142544;--code:#10151b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center}
+header h1{font-size:18px;margin:0 auto 0 0}
+.chip{font-size:12px;padding:3px 10px;border-radius:999px;background:var(--infobg);color:var(--info);white-space:nowrap}
+.chip.ok{background:var(--okbg);color:var(--ok)}.chip.bad{background:var(--badbg);color:var(--bad)}.chip.warn{background:var(--warnbg);color:var(--warn)}
+nav{display:flex;gap:4px;padding:0 16px;background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
+nav button{border:0;background:none;color:var(--muted);font:inherit;font-weight:600;padding:11px 14px;border-bottom:3px solid transparent;cursor:pointer;white-space:nowrap}
+nav button.on{color:var(--accent);border-bottom-color:var(--accent)}
+main{max-width:980px;margin:0 auto;padding:20px 16px 60px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 8px}.card h3{font-size:13px;margin:14px 0 4px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+p{margin:0 0 8px}.muted{color:var(--muted)}.small{font-size:13px}
+textarea,input[type=text]{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px}
+textarea{min-height:110px;resize:vertical}textarea.mono,input.mono{font:13px/1.45 ui-monospace,Menlo,Consolas,monospace}
+button.primary{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;margin-top:10px}
+button.primary:disabled{opacity:.5;cursor:default}
+button.link{background:none;border:0;color:var(--accent);font:inherit;cursor:pointer;padding:0}
+pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto;font:12.5px/1.5 ui-monospace,Menlo,Consolas,monospace;max-height:520px;margin:6px 0;white-space:pre-wrap;word-break:break-word}
+pre.code{white-space:pre}
+.banner{border-radius:10px;padding:14px 16px;margin-bottom:14px;border:1px solid}
+.banner.ok{background:var(--okbg);color:var(--ok);border-color:var(--ok)}.banner.bad{background:var(--badbg);color:var(--bad);border-color:var(--bad)}
+.banner.warn{background:var(--warnbg);color:var(--warn);border-color:var(--warn)}.banner.info{background:var(--infobg);color:var(--info);border-color:var(--info)}
+.banner b{display:block;font-size:16px;margin-bottom:2px}.banner span{color:var(--text);white-space:pre-wrap}
+.job{display:flex;gap:12px;align-items:flex-start;cursor:pointer}.job:hover{border-color:var(--accent)}
+.job .t{flex:1;min-width:0}.job .t b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tl{list-style:none;margin:0;padding:0}.tl li{border-left:2px solid var(--line);padding:0 0 12px 14px;position:relative}
+.tl li:before{content:"";position:absolute;left:-6px;top:6px;width:10px;height:10px;border-radius:50%;background:var(--muted)}
+.tl li.ok:before{background:var(--ok)}.tl li.bad:before{background:var(--bad)}.tl li.model:before{background:var(--accent)}
+.tl time{font-size:12px;color:var(--muted);margin-right:8px}.tl .d{font-size:13px;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600}td.p{color:var(--ok);font-weight:600}td.f{color:var(--bad);font-weight:600}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid var(--accent);border-top-color:transparent;border-radius:50%;animation:r 1s linear infinite;vertical-align:-1px;margin-right:6px}
+@keyframes r{to{transform:rotate(360deg)}}
+details{margin:6px 0}summary{cursor:pointer;color:var(--accent);font-weight:600}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:220px}
+ol{margin:4px 0 8px 20px;padding:0}
+</style>
+</head>
+<body>
+<header><h1>HERMES Entwicklungszentrum</h1><span id="chips"></span></header>
+<nav>
+  <button data-tab="neu" class="on">Neue Fähigkeit</button>
+  <button data-tab="jobs">Entwicklungen</button>
+  <button data-tab="experte">Experte</button>
+</nav>
+<main>
+<section id="tab-neu">
+  <div id="sysbanner"></div>
+  <div class="card">
+    <h2>Was soll HERMES können?</h2>
+    <p class="muted">Beschreiben Sie die gewünschte Fähigkeit in Ihren eigenen Worten. HERMES analysiert die Anforderung mit seinem KI-Modell, schreibt neuen Programmcode, testet ihn in einer abgeschotteten Sandbox und lässt ihn unabhängig prüfen. Eine Freigabe erteilt ausschließlich Mission Control.</p>
+    <textarea id="desc" maxlength="4000" placeholder="Zum Beispiel: HERMES soll aus einer Liste meiner Fahrten mit Datum, Kilometern und getankten Litern den Durchschnittsverbrauch pro Monat berechnen und auffällige Monate nennen."></textarea>
+    <button class="primary" id="go">Entwicklung beauftragen</button>
+    <p id="gomsg" class="small muted" style="margin-top:8px"></p>
+  </div>
+  <div class="card small muted">
+    <b>Was hier ehrlich gilt:</b> Es gibt keine vorbereiteten Lösungen und keine simulierten Fortschritte. Jede Zeile im Entwicklungsverlauf ist ein tatsächlich ausgeführter Schritt. Wenn HERMES eine Aufgabe nicht sicher lösen kann, steht dort warum. Neue Fähigkeiten können nur Daten verarbeiten, die ihnen als Text übergeben werden – kein Netzwerk, keine Dateien, keine Geräte, keine Nachrichten.
+  </div>
+</section>
+<section id="tab-jobs" hidden><div id="joblist"></div><div id="detail"></div></section>
+<section id="tab-experte" hidden>
+  <div class="card"><h2>Systemzustand</h2><pre id="x-status"></pre></div>
+  <div class="card"><h2>Capability-Register (Entwicklung)</h2><pre id="x-reg"></pre></div>
+  <div class="card"><h2>Audit-Protokoll (Hashkette)</h2><p id="x-chain" class="small"></p><pre id="x-audit"></pre></div>
+</section>
+</main>
+<script>
+"use strict";
+var S = {tab: "neu", job: null, jobs: [], status: null, demoOut: {}, open: {}};
+function $(id){return document.getElementById(id);}
+function el(tag, attrs, kids){
+  var e = document.createElement(tag), k;
+  for (k in (attrs||{})) { if (k === "text") e.textContent = attrs[k]; else if (k.slice(0,2) === "on") e[k] = attrs[k]; else e.setAttribute(k, attrs[k]); }
+  (kids||[]).forEach(function(c){ if (c) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+  return e;
+}
+function api(path, body){
+  var o = body ? {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)} : {};
+  return fetch(path, o).then(function(r){ return r.json().then(function(j){ j._http = r.status; return j; }); });
+}
+function fmtTime(iso){ var d = new Date(iso); return isNaN(d) ? "" : d.toLocaleTimeString("de-DE"); }
+function fmtDate(iso){ var d = new Date(iso); return isNaN(d) ? "" : d.toLocaleString("de-DE"); }
+function since(iso){ var s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime())/1000)); return s < 90 ? s + " s" : Math.round(s/60) + " min"; }
+var ST = {
+  queued:["info","Wartet","Der Auftrag wartet, bis der vorherige abgeschlossen ist."],
+  running:["info","In Entwicklung",""],
+  blocked:["warn","Blockiert",""], failed:["bad","Fehlgeschlagen",""],
+  review_failed:["bad","Prüfung nicht bestanden",""], covered:["info","Bereits vorhanden",""],
+  awaiting_approval:["ok","Entwickelt – wartet auf Freigabe",""], approved:["ok","Von Mission Control freigegeben",""]
+};
+function chip(text, cls){ return el("span", {class:"chip " + (cls||""), text:text}); }
+
+function loadStatus(){
+  api("/api/status").then(function(s){
+    S.status = s; var c = $("chips"); c.textContent = "";
+    c.appendChild(chip(s.shadow_mode ? "Shadow-Modus aktiv" : "Shadow-Modus AUS", s.shadow_mode ? "ok" : "bad")); c.appendChild(document.createTextNode(" "));
+    c.appendChild(chip(s.model.available ? "Modell: " + s.model.model : "Kein KI-Modell", s.model.available ? "ok" : "bad")); c.appendChild(document.createTextNode(" "));
+    c.appendChild(chip(s.sandbox_available ? "Sandbox bereit" : "Sandbox fehlt", s.sandbox_available ? "ok" : "bad")); c.appendChild(document.createTextNode(" "));
+    if (s.killswitch_active) c.appendChild(chip("Kill Switch AKTIV", "bad"));
+    var b = $("sysbanner"); b.textContent = ""; var probs = [];
+    if (s.killswitch_active) probs.push("Der Kill Switch ist aktiv – es werden keine Aufträge angenommen. " + s.killswitch_reason);
+    if (!s.model.available) probs.push("Das KI-Modell ist nicht verfügbar (" + s.model.reason + "). Aufträge werden blockiert, es gibt kein Ersatzverfahren.");
+    if (!s.sandbox_available) probs.push("Die Sandbox (bwrap) fehlt. Generierter Code wird nicht ausgeführt.");
+    if (!s.codex_available) probs.push("Der unabhängige Prüfer (Codex) ist nicht verfügbar. Entwicklungen können nicht an Mission Control übergeben werden.");
+    if (!s.audit_chain_ok) probs.push("Die Audit-Hashkette ist beschädigt (Eintrag " + s.audit_broken_at + ").");
+    probs.forEach(function(p){ b.appendChild(el("div", {class:"banner warn"}, [el("b",{text:"Hinweis"}), el("span",{text:p})])); });
+    if (S.tab === "experte") $("x-status").textContent = JSON.stringify(s, null, 2);
+  }).catch(function(){ $("chips").textContent = ""; $("chips").appendChild(chip("Server nicht erreichbar","bad")); });
+}
+
+function showTab(t){
+  S.tab = t;
+  ["neu","jobs","experte"].forEach(function(n){ $("tab-"+n).hidden = n !== t; });
+  Array.prototype.forEach.call(document.querySelectorAll("nav button"), function(b){ b.className = b.getAttribute("data-tab") === t ? "on" : ""; });
+  if (t === "experte") loadExpert();
+  if (t === "jobs") poll();
+}
+function loadExpert(){
+  if (S.status) $("x-status").textContent = JSON.stringify(S.status, null, 2);
+  api("/api/registry").then(function(r){ $("x-reg").textContent = JSON.stringify(r, null, 2); });
+  api("/api/audit").then(function(a){
+    $("x-chain").textContent = (a.chain_ok ? "Hashkette intakt" : "HASHKETTE BESCHÄDIGT bei Eintrag " + a.broken_at) + " · " + a.count + " Einträge (letzte 200 angezeigt)";
+    $("x-audit").textContent = a.entries.map(function(e){ return e.ts + "  " + e.event + "  " + e.cap_id + "  " + e.outcome + "  " + JSON.stringify(e.details); }).join("\n");
+  });
+}
+
+$("go").onclick = function(){
+  var d = $("desc").value.trim(); if (!d) { $("gomsg").textContent = "Bitte beschreiben Sie zuerst die gewünschte Fähigkeit."; return; }
+  $("go").disabled = true;
+  api("/api/develop", {description: d}).then(function(r){
+    $("go").disabled = false;
+    if (r.job_id) { $("desc").value = ""; $("gomsg").textContent = ""; S.job = r.job_id; showTab("jobs"); }
+    else $("gomsg").textContent = r.error || "Auftrag wurde nicht angenommen.";
+  }).catch(function(){ $("go").disabled = false; $("gomsg").textContent = "Server nicht erreichbar."; });
+};
+
+function poll(){
+  api("/api/jobs").then(function(jobs){
+    S.jobs = jobs; renderList();
+    if (S.job) api("/api/jobs/" + S.job).then(function(j){ if (j.id) renderDetail(j); });
+  }).catch(function(){});
+}
+function renderList(){
+  var box = $("joblist"); box.textContent = "";
+  if (S.job) { box.appendChild(el("p", {}, [el("button", {class:"link", text:"← Alle Entwicklungen", onclick:function(){ S.job = null; $("detail").textContent = ""; renderList(); }})])); return; }
+  if (!S.jobs.length) { box.appendChild(el("div", {class:"card muted", text:"Noch keine Entwicklungsaufträge."})); return; }
+  S.jobs.forEach(function(j){
+    var st = ST[j.status] || ["info", j.status, ""];
+    box.appendChild(el("div", {class:"card job", onclick:function(){ S.job = j.id; poll(); }}, [
+      el("div", {class:"t"}, [el("b", {text: j.name || j.description}), el("span", {class:"small muted", text: fmtDate(j.created_at) + (j.cap_id ? " · " + j.cap_id + (j.version ? "@" + j.version : "") : "") + (j.status === "running" ? " · " + j.stage : "")})]),
+      chip(st[1], st[0] === "info" ? "" : st[0])
+    ]));
+  });
+}
+function section(title, kids){ return el("div", {class:"card"}, [el("h2", {text:title})].concat(kids)); }
+function kv(label, value){ return el("p", {}, [el("b", {text: label + ": "}), value == null ? "–" : String(value)]); }
+function det(key, summary, kids){
+  var d = el("details", {}, [el("summary", {text: summary})].concat(kids));
+  if (S.open[key]) d.open = true;
+  d.ontoggle = function(){ S.open[key] = d.open; };
+  return d;
+}
+function evClass(t){
+  if (t === "MODELL") return "model";
+  if (/FEHLER|ABGELEHNT|FAILED|BLOCKED|NICHT_BESTANDEN|FEHLT|UNGUELTIG|ABBRUCH/.test(t)) return "bad";
+  if (/BESTANDEN|_OK|REGISTRIERT|AWAITING|FREIGEGEBEN|TESTS$|^CODE$|VERSTANDEN|KORRIGIERT/.test(t)) return "ok";
+  return "";
+}
+function renderDetail(j){
+  var keep = {}; ["demo-in","demo-par","ap-at","ap-tok"].forEach(function(id){ var e = $(id); if (e) keep[id] = e.value; });
+  var focused = document.activeElement && document.activeElement.id;
+  var box = $("detail"); var y = window.scrollY; box.textContent = "";
+  var st = ST[j.status] || ["info", j.status, ""];
+  var running = j.status === "running" || j.status === "queued";
+  box.appendChild(el("div", {class:"banner " + st[0]}, [
+    el("b", {}, [running ? el("span", {class:"spin"}) : null, st[1] + (j.status === "running" ? ": " + j.stage + " (seit " + since(j.stage_since) + ")" : "")]),
+    el("span", {text: j.status_reason || st[2]})]));
+
+  box.appendChild(section("Ihre Anforderung", [el("p", {text: j.description}),
+    j.requirement_full ? det("req", "Zugeschaltete Schnittstellenvorgabe des Abnahme-Benchmarks", [el("pre", {text: j.requirement_full})]) : null,
+    el("p", {class:"small muted", text:"Auftrag " + j.id + " · " + fmtDate(j.created_at)})]));
+
+  var m = j.model, calls = m.calls || [];
+  box.appendChild(section("Verwendetes KI-Modell", m.name ? [
+    kv("Modell", m.name), kv("Anbindung", m.via || "Mission Control"),
+    kv("Tatsächliche Modellanfragen", calls.length + " · " + m.prompt_tokens + " Eingabe-Token · " + m.completion_tokens + " erzeugte Token"),
+    calls.length ? det("calls", "Einzelne Modellanfragen", [el("table", {}, [el("tr", {}, ["Zweck","Token ein","Token aus","Dauer","JARVIS-Vorrang"].map(function(h){ return el("th",{text:h}); }))].concat(calls.map(function(c){
+      return el("tr", {}, [c.title, c.prompt_tokens, c.completion_tokens, c.duration_s + " s", c.jarvis_interruptions ? c.jarvis_interruptions + "× unterbrochen" : "–"].map(function(v){ return el("td",{text:String(v)}); })); })))]) : null
+  ] : [el("p", {class:"muted", text:"Es wurde (noch) kein Modell verwendet."})]));
+
+  var sp = j.spec;
+  if (sp) box.appendChild(section("Verständnis und Lösungsentwurf des Modells", [
+    el("h3",{text:"So hat HERMES die Aufgabe verstanden"}), el("p",{text: sp.verstaendnis}),
+    sp.machbar === false ? el("h3",{text:"Warum nicht umsetzbar"}) : null, sp.machbar === false ? el("p",{text: sp.ablehnungsgrund}) : null,
+    sp.faehigkeitsluecke ? el("h3",{text:"Erkannte Fähigkeitslücke"}) : null, sp.faehigkeitsluecke ? el("p",{text: sp.faehigkeitsluecke}) : null,
+    sp.loesungsentwurf ? el("h3",{text:"Lösungsentwurf"}) : null, sp.loesungsentwurf ? el("ol", {}, sp.loesungsentwurf.map(function(s){ return el("li",{text:s}); })) : null,
+    sp.nutzen ? el("h3",{text:"Praktischer Nutzen"}) : null, sp.nutzen ? el("p",{text: sp.nutzen}) : null,
+    sp.akzeptanzkriterien ? det("akz", "Akzeptanzkriterien, Ein- und Ausgabeformat", [el("ol", {}, sp.akzeptanzkriterien.map(function(s){ return el("li",{text:s}); })), kv("Eingabe", sp.eingabeformat), kv("Ausgabe", sp.ausgabeformat)]) : null
+  ]));
+
+  box.appendChild(section("Entwicklungsverlauf (tatsächliche Ereignisse)", [el("ul", {class:"tl"}, j.events.map(function(e){
+    return el("li", {class: evClass(e.type)}, [el("time",{text: fmtTime(e.time)}), el("b",{text: e.title}), e.detail ? el("div",{class:"d", text: e.detail}) : null]); }))]));
+
+  if (j.code) box.appendChild(section("Generierter Code", [
+    el("p", {class:"small muted", text: j.security_check.lines + " Zeilen · SHA-256 " + j.code_sha256.slice(0,16) + "… · Importe: " + (j.security_check.imports.join(", ") || "keine") + " · " + j.code_history.length + " Fassung(en)" + (j.artifacts && j.artifacts.git_commit ? " · Git " + j.artifacts.git_commit : "")}),
+    det("code", "Code anzeigen", [el("pre", {class:"code", text: j.code})]),
+    j.code_history.length > 1 ? det("hist", "Verlauf der Fassungen", [el("ol", {}, j.code_history.map(function(h){ return el("li",{text: fmtTime(h.time) + " · " + h.lines + " Zeilen · " + h.note}); }))]) : null,
+    j.tests_source ? det("tsrc", "Unabhängig erzeugte Testdatei anzeigen", [el("pre", {class:"code", text: j.tests_source})]) : null
+  ]));
+
+  var tr = j.test_report;
+  if (tr) {
+    var kids = [];
+    if (tr.tests) {
+      kids.push(el("p", {}, [el("b",{text: tr.passed + " von " + tr.tests.length + " Tests bestanden"}), " · ausgeführt in " + tr.sandbox.sandbox + ", Netzwerk " + tr.sandbox.network + ", " + tr.sandbox.duration_s + " s · " + j.rounds + " Prüfrunde(n)"]));
+      kids.push(el("table", {}, [el("tr", {}, ["Test","Art","Was geprüft wird","Ergebnis"].map(function(h){ return el("th",{text:h}); }))].concat(tr.tests.map(function(t){
+        return el("tr", {}, [el("td",{text:t.name}), el("td",{text:t.kategorie}), el("td",{text:t.doc}), el("td",{class: t.passed ? "p" : "f", text: t.passed ? "bestanden" : "FEHLER: " + t.detail})]); }))));
+    } else kids.push(el("p", {class:"f", text:"Sandbox-Lauf fehlgeschlagen: " + tr.error}));
+    if (j.mutation_report) kids.push(el("p", {class:"small muted", text:"Aussagekraft der Tests: gegen zwei Leerimplementierungen ausgeführt – " + Object.keys(j.mutation_report).map(function(k){ return k + ": " + (j.mutation_report[k].faelschlich_bestanden.length ? j.mutation_report[k].faelschlich_bestanden.length + " fälschlich bestanden" : "alle relevanten Tests schlagen fehl"); }).join("; ")}));
+    var b = j.benchmark;
+    if (b) {
+      kids.push(el("h3",{text:"Unabhängiger Abnahme-Benchmark (handgeschriebene Testdaten, dem Modell unbekannt)"}));
+      if (b.kriterien) {
+        kids.push(el("p", {}, [el("b",{text: b.passed ? "Bestanden" : "Nicht bestanden"}), " · Recall große Spitzen " + b.recall_grosse_spitzen + " · Precision " + b.precision + " · falsch positiv " + b.falsch_positiv_gesamt + " · falsch negativ " + b.falsch_negativ_gross + " · Kontextspitzen " + b.kontext_spitzen_erkannt_info]));
+        kids.push(el("table", {}, [el("tr", {}, [el("th",{text:"Kriterium"}), el("th",{text:"Ergebnis"})])].concat(Object.keys(b.kriterien).map(function(k){ return el("tr", {}, [el("td",{text:k}), el("td",{class: b.kriterien[k] ? "p" : "f", text: b.kriterien[k] ? "erfüllt" : "verletzt"})]); }))));
+        kids.push(det("bsz", "Szenarien im Detail", [el("pre", {text: JSON.stringify(b.szenarien, null, 2)})]));
+      } else kids.push(el("p", {class:"f", text: String(b.fehler)}));
+    }
+    box.appendChild(section("Testergebnisse", kids));
+  }
+
+  if (j.verified && j.artifacts) {
+    var out = S.demoOut[j.id];
+    box.appendChild(section("Ausprobieren", [
+      el("p", {class:"muted small", text:"Der Code läuft mit Ihrer Eingabe in der abgeschotteten DEV-Sandbox (kein Netzwerk, keine Dateien). Das ist ein Probelauf, keine produktive Ausführung."}),
+      kv("Erwartete Eingabe", sp.eingabeformat),
+      el("textarea", {id:"demo-in", class:"mono"}),
+      el("p", {class:"small muted", style:"margin-top:8px", text:"Einstellungen (JSON, optional):"}),
+      el("input", {id:"demo-par", type:"text", class:"mono"}),
+      el("button", {class:"primary", id:"demo-go", text:"In der Sandbox ausführen", onclick:function(){ runDemo(j.id); }}),
+      out ? el("h3",{text: out.ok ? "Ergebnis" : "Fehler"}) : null,
+      out ? el("pre", {text: out.ok ? JSON.stringify(out.output, null, 2) : String(out.error)}) : null,
+      out && out.sandbox ? el("p", {class:"small muted", text: out.sandbox.sandbox + " · Netzwerk " + out.sandbox.network + " · " + out.sandbox.duration_s + " s"}) : null
+    ]));
+    $("demo-in").value = keep["demo-in"] != null ? keep["demo-in"] : (j.demo ? j.demo.input : "");
+    $("demo-par").value = keep["demo-par"] != null ? keep["demo-par"] : JSON.stringify(j.demo ? j.demo.params : {});
+  }
+
+  var rv = j.review;
+  if (rv) {
+    var v = rv.verdict;
+    box.appendChild(section("Unabhängige Prüfung (Codex)", rv.available ? [
+      el("p", {}, [el("b", {class: rv.passed ? "p" : "f", text: rv.passed ? "Bestanden" : "Nicht bestanden"}), " · " + rv.reviewer + " · " + rv.duration_s + " s · geprüfter Code " + rv.code_sha256.slice(0,16) + "…"]),
+      el("p", {text: v.begruendung}),
+      kv("Anforderung inhaltlich erfüllt", v.erfuellt_anforderung ? "ja" : "nein"), kv("Tests aussagekräftig", v.tests_aussagekraeftig ? "ja" : "nein"),
+      kv("Sicherheitsbedenken", (v.sicherheitsbedenken || []).join("; ") || "keine"),
+      (v.befunde || []).length ? el("table", {}, [el("tr", {}, [el("th",{text:"Schwere"}), el("th",{text:"Befund"})])].concat(v.befunde.map(function(b){ return el("tr", {}, [el("td",{text:b.schwere}), el("td",{text:b.text})]); }))) : null
+    ] : [el("p", {class:"f", text:"Prüfung nicht verfügbar: " + rv.error}), el("p", {class:"muted", text:"Ohne unabhängige Prüfung wird nichts an Mission Control übergeben."})]));
+  }
+
+  var ap = j.approval, keyOk = S.status && S.status.mc_public_key_configured;
+  var apKids = [kv("Status", ap.state === "freigegeben" ? "kryptografisch freigegeben (Ed25519-Signatur gültig)" : ap.state === "wartet" ? "wartet auf Signatur von Mission Control" : "nicht vorgelegt"),
+    el("p", {class:"muted small", text: ap.detail || ""})];
+  if (ap.last_refusal) apKids.push(el("p", {class:"f", text:"Letzter Freigabeversuch abgelehnt (" + fmtDate(ap.last_attempt) + "): " + ap.last_refusal}));
+  if (j.manifest_hash) apKids.push(kv("Manifest-Hash (bindet Code, Rechte und Sandbox-Regeln)", j.manifest_hash));
+  if (j.status === "awaiting_approval") {
+    apKids.push(el("p", {class: keyOk ? "muted small" : "f", text: keyOk ? "Öffentlicher Schlüssel von Mission Control ist hinterlegt. Die Signatur wird kryptografisch geprüft." : "Es ist kein öffentlicher Schlüssel von Mission Control hinterlegt. Jeder Freigabeversuch wird abgelehnt."}));
+    apKids.push(det("mc", "Für Mission Control: Signatur einreichen", [
+      el("p", {class:"small muted", text:"Zu signieren ist exakt: " + j.cap_id + "|" + j.version + "|<approved_at>|" + j.manifest_hash}),
+      el("input", {id:"ap-at", type:"text", class:"mono", placeholder:"approved_at, z. B. 2026-12-08T10:00:00Z"}),
+      el("textarea", {id:"ap-tok", class:"mono", style:"min-height:60px;margin-top:8px", placeholder:"Ed25519-Signatur (128 Hex-Zeichen)"}),
+      el("button", {class:"primary", text:"Signatur prüfen lassen", onclick:function(){ approve(j.id); }}),
+      el("p", {id:"ap-msg", class:"small"}),
+      j.manifest ? det("mani", "Manifest anzeigen", [el("pre", {text: JSON.stringify(j.manifest, null, 2)})]) : null
+    ]));
+  }
+  box.appendChild(section("Freigabe durch Mission Control", apKids));
+  ["ap-at","ap-tok"].forEach(function(id){ if ($(id) && keep[id] != null) $(id).value = keep[id]; });
+  if (focused && $(focused)) $(focused).focus();
+  window.scrollTo(0, y);
+}
+function runDemo(id){
+  var params; try { params = JSON.parse($("demo-par").value || "{}"); } catch (e) { S.demoOut[id] = {ok:false, error:"Die Einstellungen sind kein gültiges JSON."}; poll(); return; }
+  $("demo-go").disabled = true;
+  api("/api/jobs/" + id + "/demo", {input: $("demo-in").value, params: params}).then(function(r){ S.demoOut[id] = r; poll(); })
+    .catch(function(){ S.demoOut[id] = {ok:false, error:"Server nicht erreichbar."}; poll(); });
+}
+function approve(id){
+  api("/api/jobs/" + id + "/approve", {approved_at: $("ap-at").value, token: $("ap-tok").value}).then(function(r){
+    if (!r.ok && $("ap-msg")) $("ap-msg").textContent = "Abgelehnt: " + r.error; poll(); });
+}
+Array.prototype.forEach.call(document.querySelectorAll("nav button"), function(b){ b.onclick = function(){ showTab(b.getAttribute("data-tab")); }; });
+loadStatus(); poll();
+setInterval(loadStatus, 15000);
+setInterval(function(){
+  var busy = S.jobs.some(function(j){ return j.status === "running" || j.status === "queued"; });
+  var typing = document.activeElement && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName) && S.tab === "jobs" && !busy;
+  if (S.tab === "jobs" && !typing && (busy || !S.job)) poll();
+}, 2500);
+</script>
+</body>
+</html>
