@@ -1,0 +1,20 @@
+[Unit]
+Description=HERMES Capability Center — DEV Dashboard
+After=network.target tailscaled.service
+Documentation=https://github.com/salvino68/speech-to-text-pro
+
+[Service]
+Type=simple
+User=andreas
+WorkingDirectory=/home/andreas/hermes-capability-center
+ExecStart=/usr/bin/python3 /home/andreas/hermes-capability-center/dev/hermes-capability-expansion/hermes_cap_center/server.py 100.108.47.99 9090
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Shadow mode active — no production capability execution
+Environment=HERMES_SHADOW_MODE=1
+
+[Install]
+WantedBy=multi-user.target
