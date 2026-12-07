@@ -54,7 +54,8 @@ from hermes_cap.registry.schema import (
 )
 from hermes_cap.registry.store import CapabilityStore
 
-MAX_VERIFY_ROUNDS = 6        # sandbox verification rounds incl. model repairs
+MAX_REPAIRS = {"tests": 5, "benchmark": 3, "review": 1}   # model repairs per failing stage
+MAX_REDESIGNS = 1             # times the model may revise its own design after a failure
 MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
 MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
 MAX_REVIEWS = 2              # Codex reviews per job (initial + one after repair)
@@ -415,7 +416,8 @@ class Pipeline:
             "code": None, "code_sha256": None, "code_history": [],
             "tests_source": None, "test_report": None, "mutation_report": None,
             "security_check": None, "benchmark": None, "demo": None,
-            "verified": False, "rounds": 0, "test_revisions": [],
+            "verified": False, "rounds": 0, "test_revisions": [], "redesigns": 0,
+            "last_failure": "", "spec_history": [],
             "review": None, "manifest": None, "manifest_hash": None,
             "artifacts": None,
             "approval": {"state": "keine", "verified": False, "detail":
@@ -503,9 +505,16 @@ class Pipeline:
                         "Das Modell erhaelt nur die Schnittstelle, nicht die Testdaten.")
 
         spec = self._analyse(job, requirement)
-        code = self._write_code(job, requirement, spec)
-        tests = self._write_tests(job, requirement, spec)
-        code, tests = self._verify_loop(job, requirement, spec, code, tests, bench_source)
+        while True:
+            try:
+                code = self._write_code(job, requirement, spec)
+                tests = self._write_tests(job, requirement, spec)
+                code, tests = self._verify_loop(job, requirement, spec, code, tests, bench_source)
+                break
+            except Failed as exc:
+                if job["redesigns"] >= MAX_REDESIGNS:
+                    raise
+                spec = self._redesign(job, requirement, spec, str(exc))
         self._demo(job, spec, code)
         self._version_and_register(job, spec, code, tests)
         self._review(job, requirement, spec, bench_source)
@@ -562,6 +571,40 @@ class Pipeline:
                     "\n".join(f"{i}. {s}" for i, s in enumerate(spec["loesungsentwurf"], 1)))
         job["cap_id"] = spec["cap_id"]
         return spec
+
+    def _redesign(self, job: dict, requirement: str, old_spec: dict, failure: str) -> dict:
+        """The first design did not lead to working code: the model revises its own design."""
+        job["redesigns"] += 1
+        self._event(job, "ENTWURF_VERWORFEN", "Erster Loesungsentwurf gescheitert - Modell ueberarbeitet den Entwurf",
+                    failure)
+        user = (
+            f"ANFORDERUNG DES NUTZERS:\n{requirement}\n\n"
+            f"DEIN BISHERIGER ENTWURF (gescheitert):\n{json.dumps(old_spec, ensure_ascii=False, indent=1)}\n\n"
+            f"WARUM ER GESCHEITERT IST:\n{failure}\n\nLETZTER FEHLERBERICHT AUS DER SANDBOX:\n"
+            f"{job.get('last_failure', '')}\n\n"
+            "Analysiere, ob das VERFAHREN selbst ungeeignet war (nicht nur die Umsetzung), und entwirf "
+            "eine grundlegend ueberarbeitete Loesung, die diese Schwaeche vermeidet. Behalte cap_id, "
+            "Eingabe- und Ausgabeformat bei, sofern die Anforderung sie vorgibt. Setze abgedeckt_durch auf null."
+        )
+        for attempt in (1, 2):
+            res = self._ask(job, "neuentwurf", "Loesungsentwurf ueberarbeiten", _SYS_ANALYSE, user,
+                            json_format=True, max_tokens=8000)
+            spec = extract_json(res.text)
+            if isinstance(spec, dict):
+                spec["abgedeckt_durch"] = None
+            problem = self._spec_problem(spec)
+            if not problem and spec["machbar"] is True:
+                job["spec_history"].append(old_spec)
+                job["spec"] = spec
+                job["cap_id"] = spec["cap_id"]
+                job["code"] = job["tests_source"] = job["test_report"] = job["benchmark"] = None
+                job["test_revisions"] = []
+                self._event(job, "ENTWURF", f"Ueberarbeiteter Loesungsentwurf: {spec['name']} ({spec['cap_id']})",
+                            "\n".join(f"{i}. {s}" for i, s in enumerate(spec["loesungsentwurf"], 1)))
+                return spec
+            self._event(job, "ANALYSE_UNGUELTIG", "Ueberarbeiteter Entwurf nicht verwertbar",
+                        problem or "Modell haelt die Aufgabe nun fuer nicht machbar")
+        raise Failed(f"{failure} Auch ein ueberarbeiteter Entwurf kam nicht zustande.")
 
     @staticmethod
     def _spec_problem(spec) -> str:
@@ -751,7 +794,10 @@ class Pipeline:
                      extra_feedback: str = "") -> tuple:
         test_revisions = 0
         feedback, stage = extra_feedback, "review" if extra_feedback else ""
-        for rnd in range(1, MAX_VERIFY_ROUNDS + 1):
+        repairs = {"tests": 0, "benchmark": 0, "review": 0}
+        rnd = 0
+        while True:
+            rnd += 1
             self._check_killswitch()
             if not feedback:
                 job["rounds"] += 1
@@ -786,8 +832,10 @@ class Pipeline:
                                 f"Sandbox-Test nicht bestanden ({report.get('failed', '?')} von {n_total} fehlgeschlagen)"
                                 if n_total else "Sandbox-Lauf fehlgeschlagen", feedback[:1500])
                     self._audit("sandbox_test", job, "failed", {"failed": report.get("failed")})
-            if rnd == MAX_VERIFY_ROUNDS:
+            job["last_failure"] = f"[{stage}] {feedback}"[:4000]
+            if repairs[stage] >= MAX_REPAIRS[stage]:
                 break
+            repairs[stage] += 1
             # ── model repair from the real failure output ──
             user = (self._spec_text(requirement, spec)
                     + f"\n\nAKTUELLER CODE (capability.py):\n```python\n{code}```"
@@ -828,9 +876,11 @@ class Pipeline:
                                 problem or "Modell lieferte unveraenderten Code")
             feedback = ""
         job["verified"] = False
+        what = {"tests": "die unabhaengigen Tests", "benchmark": "der unabhaengige Abnahme-Benchmark",
+                "review": "die Befunde des Pruefers"}[stage]
         raise Failed(
-            f"Nach {MAX_VERIFY_ROUNDS} Pruefrunden erfuellt der Code die Anforderung nicht "
-            f"(letzter Stand: {stage}). Die Faehigkeit wird nicht registriert und nicht vorgelegt.")
+            f"Auch nach {repairs[stage]} Korrekturversuchen des Modells sind {what} nicht bestanden. "
+            "Die Faehigkeit wird nicht registriert und nicht vorgelegt.")
 
     def _demo(self, job: dict, spec: dict, code: str) -> None:
         self._stage(job, "Sandbox: Probelauf mit Beispieldaten")

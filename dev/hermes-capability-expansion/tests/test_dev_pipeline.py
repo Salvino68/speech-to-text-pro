@@ -194,11 +194,13 @@ def test_buggy_code_is_detected_and_repaired_from_real_failures(tmp_path):
 
 @needs_bwrap
 def test_unrepaired_code_fails_and_is_not_registered(tmp_path):
-    script = {**HAPPY, "code": [block(BUGGY)],
-              "reparatur": ["SCHULD: code\nGRUND: x\n" + block(BUGGY.replace("+ 1", f"+ {i}")) for i in range(2, 9)]}
+    script = {**HAPPY, "code": [block(BUGGY)] * 2, "tests": [block(TESTS)] * 2,
+              "neuentwurf": [json.dumps(SPEC)],
+              "reparatur": ["SCHULD: code\nGRUND: x\n" + block(BUGGY.replace("+ 1", f"+ {i}")) for i in range(2, 14)]}
     p = make(tmp_path, script)
     job = run(p)
     assert job["status"] == "failed" and job["verified"] is False
+    assert job["redesigns"] == 1 and any(e["type"] == "ENTWURF_VERWORFEN" for e in job["events"])
     assert p.store.list_all() == [] and job["artifacts"] is None
     status, body = p.approve(job["id"], "2026-01-01T00:00:00Z", "ab" * 64)
     assert status == 409 and body["ok"] is False
@@ -206,15 +208,15 @@ def test_unrepaired_code_fails_and_is_not_registered(tmp_path):
 
 @needs_bwrap
 def test_vacuous_tests_are_rejected(tmp_path):
-    p = make(tmp_path, {**HAPPY, "tests": [block(VACUOUS)] * 3})
+    p = make(tmp_path, {**HAPPY, "neuentwurf": [json.dumps(SPEC)], "code": [block(GOOD)] * 2, "tests": [block(VACUOUS)] * 6})
     job = run(p)
     assert job["status"] == "failed" and "aussagekraeftigen Tests" in job["status_reason"]
 
 
 @needs_bwrap
 def test_model_cannot_weaken_tests_to_pass(tmp_path):
-    script = {**HAPPY, "code": [block(BUGGY)],
-              "reparatur": ["SCHULD: test\nGRUND: Test falsch.\n" + block(VACUOUS)] * 8}
+    script = {**HAPPY, "neuentwurf": [json.dumps(SPEC)], "code": [block(BUGGY)] * 2, "tests": [block(TESTS)] * 2,
+              "reparatur": ["SCHULD: test\nGRUND: Test falsch.\n" + block(VACUOUS)] * 12}
     p = make(tmp_path, script)
     job = run(p)
     assert job["status"] == "failed"
@@ -224,10 +226,10 @@ def test_model_cannot_weaken_tests_to_pass(tmp_path):
 @needs_bwrap
 def test_forbidden_code_never_runs_and_job_fails(tmp_path):
     evil = "import os\ndef run(input_text, params):\n    return {'x': os.listdir('/')}\n"
-    p = make(tmp_path, {**HAPPY, "code": [block(evil)] * 3})
+    p = make(tmp_path, {**HAPPY, "neuentwurf": [json.dumps(SPEC)], "code": [block(evil)] * 6})
     job = run(p)
     assert job["status"] == "failed" and job["code"] is None
-    assert sum(e["type"] == "CODE_ABGELEHNT" for e in job["events"]) == 3
+    assert sum(e["type"] == "CODE_ABGELEHNT" for e in job["events"]) == 6
 
 
 @needs_bwrap
@@ -482,7 +484,7 @@ def test_capability_cannot_reach_the_test_runner(tmp_path):
 @needs_bwrap
 def test_tests_overwritten_with_none_are_rejected(tmp_path):
     hollow = TESTS + "\ntest_a = test_b = test_c = test_d = test_e = test_f = test_g = None\n"
-    p = make(tmp_path, {**HAPPY, "tests": [block(hollow)] * 3})
+    p = make(tmp_path, {**HAPPY, "neuentwurf": [json.dumps(SPEC)], "code": [block(GOOD)] * 2, "tests": [block(hollow)] * 6})
     job = run(p)
     assert job["status"] == "failed" and job["test_report"] is None
 
@@ -525,3 +527,14 @@ def test_benchmark_rejects_contract_violations():
     def sloppy(text, params):   # right timestamps would not matter: no consumption value
         return {"spikes": [{"timestamp": "2025-03-04T13:00:00", "explanation": "Irgendein Text mit 1 Zahl darin"}]}
     assert b.evaluate(sloppy)["kriterien"]["K7_erklaerungen_vollstaendig"] is False
+
+
+@needs_bwrap
+def test_failed_design_is_revised_once_and_can_then_succeed(tmp_path):
+    script = {"analyse": [json.dumps(SPEC)], "code": [block(BUGGY), block(GOOD)],
+              "tests": [block(TESTS)] * 2, "neuentwurf": [json.dumps({**SPEC, "name": "Wortzaehler v2"})],
+              "reparatur": ["SCHULD: code\nGRUND: x\n" + block(BUGGY.replace("+ 1", f"+ {i}")) for i in range(2, 7)]}
+    p = make(tmp_path, script)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert job["redesigns"] == 1 and job["spec"]["name"] == "Wortzaehler v2" and len(job["spec_history"]) == 1
