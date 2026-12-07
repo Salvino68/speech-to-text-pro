@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
-from hermes_cap.killswitch import is_capability_expansion_enabled
+from hermes_cap.killswitch import is_capability_expansion_enabled, is_shadow_mode_enabled
 from hermes_cap.registry.schema import (
     ApprovalRecord,
     CapabilityDefinition,
@@ -216,6 +216,11 @@ class ApprovalGate:
         enabled, ks_reason = is_capability_expansion_enabled()
         if not enabled:
             return False, ks_reason
+
+        # Shadow mode: development pipeline runs; execution always blocked until MC activates.
+        shadow, shadow_reason = is_shadow_mode_enabled()
+        if shadow:
+            return False, shadow_reason
 
         if cap.status != CapabilityStatus.ACTIVE:
             return False, (

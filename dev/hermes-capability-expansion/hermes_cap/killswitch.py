@@ -1,23 +1,27 @@
 """
-HERMES Capability Expansion — central kill switch (Point 7).
+HERMES Capability Expansion — central kill switch + shadow mode (Pilot Phase).
 
-A single mechanism to disable ALL capability execution immediately,
-without touching JARVIS 3, Mission Control, or any existing MCP interface.
+Kill switch: immediately disables ALL capability execution without any code change.
+Shadow mode: capability development pipeline runs fully, but can_execute() always
+             returns False. MC retains exclusive activation authority.
 
-Activation methods (any one is sufficient):
-  1. Environment variable:  HERMES_CAPABILITY_KILLSWITCH=1
-  2. Sentinel file:         path returned by KillSwitch.sentinel_path()
-                            (default: /etc/hermes/capability_expansion.disabled)
-                            or override via HERMES_KILLSWITCH_FILE env var
+Kill switch activation (any one is sufficient):
+  1. Environment variable:  HERMES_CAPABILITY_KILLSWITCH=1  (also: true, yes)
+  2. Sentinel file:         /etc/hermes/capability_expansion.disabled
+                            (override via HERMES_KILLSWITCH_FILE env var)
 
-When active:
-  - ApprovalGate.can_execute() returns (False, "HERMES Capability Expansion disabled")
-  - No capability code is executed
-  - Existing JARVIS 3 functions are unaffected
+Shadow mode activation:
+  - Environment variable:  HERMES_SHADOW_MODE=1  (also: true, yes)
+  - Effect: HERMES develops capabilities up to PENDING_REVIEW; execution blocked.
 
 Rollback / re-enable:
-  - Remove the sentinel file, or unset the environment variable
-  - No code changes required; no service restart required
+  - Remove the sentinel file, or unset the environment variable.
+  - No code changes, no service restart required.
+
+Security note (Codex LOW finding — fixed):
+  Sentinel file check uses os.path.lexists() instead of Path.exists() so that
+  a broken symlink (attacker replaces file with symlink to nonexistent path)
+  still engages the kill switch.  Requires root access to /etc/hermes/ to exploit.
 """
 
 import os
@@ -25,35 +29,31 @@ from pathlib import Path
 
 _DEFAULT_SENTINEL = Path("/etc/hermes/capability_expansion.disabled")
 
+_TRUTHY = frozenset(("1", "true", "yes"))
+
 
 class KillSwitch:
     """
-    Checks whether HERMES Capability Expansion has been centrally disabled.
-
-    Usage:
-        ks = KillSwitch()
-        if ks.is_active():
-            return False, ks.reason()
+    Checks whether HERMES Capability Expansion has been centrally disabled
+    or placed into shadow (development-only) mode.
     """
 
     def sentinel_path(self) -> Path:
-        """Return the sentinel file path (from env or default)."""
         env_path = os.environ.get("HERMES_KILLSWITCH_FILE")
         return Path(env_path) if env_path else _DEFAULT_SENTINEL
 
+    def _sentinel_present(self) -> bool:
+        # lexists returns True for broken symlinks — prevents bypass via dangling symlink.
+        return os.path.lexists(str(self.sentinel_path()))
+
     def is_active(self) -> bool:
         """Return True if the kill switch is currently engaged."""
-        # Method 1: environment variable
-        if os.environ.get("HERMES_CAPABILITY_KILLSWITCH", "").strip() in ("1", "true", "yes"):
+        if os.environ.get("HERMES_CAPABILITY_KILLSWITCH", "").strip().lower() in _TRUTHY:
             return True
-        # Method 2: sentinel file
-        if self.sentinel_path().exists():
-            return True
-        return False
+        return self._sentinel_present()
 
     def reason(self) -> str:
-        """Human-readable reason string for log and gate responses."""
-        if os.environ.get("HERMES_CAPABILITY_KILLSWITCH", "").strip() in ("1", "true", "yes"):
+        if os.environ.get("HERMES_CAPABILITY_KILLSWITCH", "").strip().lower() in _TRUTHY:
             return (
                 "HERMES Capability Expansion disabled via "
                 "HERMES_CAPABILITY_KILLSWITCH environment variable"
@@ -63,37 +63,46 @@ class KillSwitch:
             f"{self.sentinel_path()}"
         )
 
+    def is_shadow_mode_active(self) -> bool:
+        """Return True when shadow mode is engaged (development on, execution off)."""
+        return os.environ.get("HERMES_SHADOW_MODE", "").strip().lower() in _TRUTHY
+
+    def shadow_mode_reason(self) -> str:
+        return (
+            "HERMES Shadow Mode active: capability development pipeline enabled, "
+            "production execution blocked. "
+            "Mission Control approval and explicit activation required."
+        )
+
     def activate_via_file(self) -> Path:
-        """
-        Create the sentinel file to engage the kill switch.
-        Returns the path of the created file.
-        """
+        """Create the sentinel file to engage the kill switch."""
         p = self.sentinel_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         p.touch()
         return p
 
     def deactivate_via_file(self) -> bool:
-        """
-        Remove the sentinel file to disengage the kill switch.
-        Returns True if the file was removed, False if it did not exist.
-        """
+        """Remove the sentinel file to disengage the kill switch."""
         p = self.sentinel_path()
-        if p.exists():
+        if os.path.lexists(str(p)):
             p.unlink()
             return True
         return False
 
 
-# Module-level singleton for use by ApprovalGate
+# Module-level singleton
 _killswitch = KillSwitch()
 
 
 def is_capability_expansion_enabled() -> tuple[bool, str]:
-    """
-    Returns (True, "") if expansion is enabled, (False, reason) if disabled.
-    Call this at the start of ApprovalGate.can_execute().
-    """
+    """Returns (True, "") if expansion is enabled, (False, reason) if kill switch active."""
     if _killswitch.is_active():
         return False, _killswitch.reason()
     return True, ""
+
+
+def is_shadow_mode_enabled() -> tuple[bool, str]:
+    """Returns (True, reason) if shadow mode is active, (False, "") otherwise."""
+    if _killswitch.is_shadow_mode_active():
+        return True, _killswitch.shadow_mode_reason()
+    return False, ""
