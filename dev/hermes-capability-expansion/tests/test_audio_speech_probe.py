@@ -330,7 +330,8 @@ class TestFullLifecycle:
         )
         store.update_status(CAPABILITY_ID, CAPABILITY_VERSION, CapabilityStatus.ACTIVE)
         active_cap = store.get(CAPABILITY_ID, CAPABILITY_VERSION)
-        ok, reason = gate.can_execute(active_cap, mc_key)
+        mc_pub_key = ApprovalGate.get_public_key_bytes(mc_key)
+        ok, reason = gate.can_execute(active_cap, mc_pub_key)
         assert ok is True, f"can_execute should return True but got: {reason}"
 
     def test_active_to_deactivated(self, tmp_path):
@@ -353,6 +354,7 @@ class TestFullLifecycle:
 
     def test_audit_log_records_lifecycle(self, tmp_path):
         log = AuditLog(str(tmp_path / "audit.jsonl"))
+        log.initialize()
         store = CapabilityStore(str(tmp_path / "registry.json"))
         cap = get_capability_definition()
         store.add(cap)
@@ -386,8 +388,9 @@ class TestFullLifecycle:
         store.add(cap)
         draft_cap = store.get(CAPABILITY_ID, CAPABILITY_VERSION)
         mc_key = ApprovalGate.generate_mc_key()
+        mc_pub_key = ApprovalGate.get_public_key_bytes(mc_key)
         gate = ApprovalGate()
-        ok, _ = gate.can_execute(draft_cap, mc_key)
+        ok, _ = gate.can_execute(draft_cap, mc_pub_key)
         assert ok is False
 
 
@@ -463,5 +466,6 @@ class TestSecurity:
         )
         store.update_status(CAPABILITY_ID, CAPABILITY_VERSION, CapabilityStatus.ACTIVE)
         active_cap = store.get(CAPABILITY_ID, CAPABILITY_VERSION)
-        ok, reason = gate.can_execute(active_cap, real_key)
+        real_pub_key = ApprovalGate.get_public_key_bytes(real_key)
+        ok, reason = gate.can_execute(active_cap, real_pub_key)
         assert ok is False, "Token from wrong key must not verify with real key"

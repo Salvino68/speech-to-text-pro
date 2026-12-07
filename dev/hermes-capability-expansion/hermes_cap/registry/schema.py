@@ -104,9 +104,10 @@ class ImplementationRef:
 class ApprovalRecord:
     approved_by: str = "mission_control"
     approved_at: str = ""
-    approval_token: str = ""
+    approval_token: str = ""   # Ed25519 signature (128 hex chars) or legacy HMAC
     manifest_hash: str = ""
     notes: str = ""
+    signature_algorithm: str = "ed25519"  # "ed25519" (default) or "hmac_sha256" (legacy)
 
 
 # ─── Capability Definition ───────────────────────────────────────────────────
@@ -287,6 +288,7 @@ def cap_from_dict(d: dict) -> CapabilityDefinition:
             approval_token=a.get("approval_token", ""),
             manifest_hash=a.get("manifest_hash", ""),
             notes=a.get("notes", ""),
+            signature_algorithm=a.get("signature_algorithm", "ed25519"),
         )
 
     return CapabilityDefinition(

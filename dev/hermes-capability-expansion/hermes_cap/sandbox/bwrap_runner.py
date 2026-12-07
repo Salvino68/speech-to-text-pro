@@ -1,10 +1,118 @@
+"""
+BwrapRunner — hard-enforced bwrap sandbox with bind-mount allowlist (F-04 fix).
+
+Bind-mount security (F-04):
+  - ALLOWED_BIND_RO_PREFIXES: canonical system paths only; no user dirs, no /root, no /home
+  - ALLOWED_BIND_RW_PREFIXES: only /tmp and /run/user subtrees
+  - All paths are canonicalized via os.path.realpath() before allowlist check
+    (resolves symlinks, normalizes .., prevents path traversal)
+  - Any path outside the allowlist raises PrivilegeEscalationAttempt immediately
+  - workdir (temp dir) is handled separately and always rw inside a /tmp prefix
+
+Network isolation:
+  - unshare_net defaults to True; capabilities may not disable it without explicit policy
+
+Resource limits:
+  - output size checked before returning
+  - timeout enforced by subprocess
+"""
+
 import os
 import shutil
 import subprocess
 import tempfile
 from typing import Optional
 
-from hermes_cap.registry.schema import BwrapPolicy, ResourceLimits, SandboxRequired
+from hermes_cap.registry.schema import (
+    BwrapPolicy,
+    PrivilegeEscalationAttempt,
+    ResourceLimits,
+    SandboxRequired,
+)
+
+
+# ── Bind-mount allowlists ─────────────────────────────────────────────────────
+
+ALLOWED_BIND_RO_PREFIXES: frozenset[str] = frozenset({
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/libx32",
+    "/bin",
+    "/sbin",
+    "/etc/alternatives",
+    "/etc/ssl",
+    "/proc",
+    "/dev",
+    "/sys",
+})
+
+ALLOWED_BIND_RW_PREFIXES: frozenset[str] = frozenset({
+    "/tmp",
+    "/run/user",
+})
+
+# Paths that must never be mounted regardless of policy
+DENIED_PATHS: frozenset[str] = frozenset({
+    "/root",
+    "/home",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/ssh",
+    "/var/run/docker.sock",
+})
+
+
+def _is_under_prefix(canonical: str, prefixes: frozenset[str]) -> bool:
+    """Return True if canonical path equals or is a child of any prefix."""
+    for prefix in prefixes:
+        if canonical == prefix or canonical.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def _is_explicitly_denied(canonical: str) -> bool:
+    for denied in DENIED_PATHS:
+        if canonical == denied or canonical.startswith(denied + "/"):
+            return True
+    return False
+
+
+def validate_bind_path(path: str, rw: bool = False) -> str:
+    """
+    Validate and canonicalize a bind-mount path.
+
+    Steps:
+      1. Resolve all symlinks and normalize (os.path.realpath)
+      2. Check against explicit deny list
+      3. Check against allowed prefixes (ro or rw)
+
+    Returns the canonical path if valid.
+    Raises PrivilegeEscalationAttempt if path is not allowed.
+    """
+    try:
+        canonical = os.path.realpath(path)
+    except (OSError, ValueError) as exc:
+        raise PrivilegeEscalationAttempt(
+            f"Cannot resolve bind path {path!r}: {exc}"
+        ) from exc
+
+    if _is_explicitly_denied(canonical):
+        raise PrivilegeEscalationAttempt(
+            f"Bind path {path!r} (resolved: {canonical!r}) is explicitly denied. "
+            "Sensitive system directories may not be mounted into the sandbox."
+        )
+
+    allowed_prefixes = ALLOWED_BIND_RW_PREFIXES if rw else ALLOWED_BIND_RO_PREFIXES
+    if not _is_under_prefix(canonical, allowed_prefixes):
+        raise PrivilegeEscalationAttempt(
+            f"Bind {'rw' if rw else 'ro'} path {path!r} (resolved: {canonical!r}) "
+            f"is not in the allowlist. "
+            f"Allowed prefixes: {sorted(allowed_prefixes)}"
+        )
+
+    return canonical
 
 
 class BwrapRunner:
@@ -14,6 +122,7 @@ class BwrapRunner:
     Security invariants:
     - run() raises SandboxRequired when bwrap is not installed.
     - There is NO fallback to unsandboxed execution — ever.
+    - All bind-mount paths are allowlist-validated and symlink-resolved.
     - Network is unshared by default; policy.unshare_net cannot be False
       without explicit MC-approved capability definition.
     - All command args are passed as a list (no shell=True — prevents injection).
@@ -35,19 +144,24 @@ class BwrapRunner:
     ) -> list[str]:
         args = [bwrap_path]
 
-        # Minimal /proc and /dev
+        # Minimal /proc and /dev (always allowed, controlled by bwrap itself)
         args += ["--proc", "/proc", "--dev", "/dev"]
 
-        # Read-only bind mounts
+        # Read-only bind mounts — validated against allowlist
         for path in policy.bind_ro:
-            if os.path.exists(path):
-                args += ["--ro-bind", path, path]
+            validated = validate_bind_path(path, rw=False)
+            if os.path.exists(validated):
+                args += ["--ro-bind", validated, validated]
 
-        # Read-write bind mounts (workdir is always rw)
-        args += ["--bind", workdir, workdir]
+        # workdir is always rw (it's a fresh tempdir under /tmp — allowed)
+        workdir_canonical = os.path.realpath(workdir)
+        args += ["--bind", workdir_canonical, workdir_canonical]
+
+        # Additional rw bind mounts — validated against rw allowlist
         for path in policy.bind_rw:
-            if path != workdir and os.path.exists(path):
-                args += ["--bind", path, path]
+            validated = validate_bind_path(path, rw=True)
+            if validated != workdir_canonical and os.path.exists(validated):
+                args += ["--bind", validated, validated]
 
         # Namespace isolation
         if policy.unshare_net:
@@ -61,7 +175,7 @@ class BwrapRunner:
         if policy.die_with_parent:
             args.append("--die-with-parent")
 
-        args += ["--chdir", workdir]
+        args += ["--chdir", workdir_canonical]
         args += ["--"] + cmd_args
         return args
 
@@ -79,9 +193,10 @@ class BwrapRunner:
         Returns: {"stdout": str, "stderr": str, "returncode": int}
 
         Raises:
-            SandboxRequired      — bwrap not installed; NO fallback
-            subprocess.TimeoutExpired — timeout_seconds exceeded
-            ValueError           — output exceeds max_output_bytes
+            SandboxRequired             — bwrap not installed; NO fallback
+            PrivilegeEscalationAttempt  — bind path outside allowlist
+            subprocess.TimeoutExpired   — timeout_seconds exceeded
+            ValueError                  — output exceeds max_output_bytes
         """
         bwrap_path = shutil.which(self.BWRAP_BINARY)
         if not bwrap_path:
@@ -94,9 +209,16 @@ class BwrapRunner:
 
         with tempfile.TemporaryDirectory(prefix="hermes_cap_bwrap_") as tmpdir:
             effective_workdir = workdir or tmpdir
+            # Validate workdir is within /tmp (always safe)
+            workdir_real = os.path.realpath(effective_workdir)
+            if not workdir_real.startswith("/tmp/"):
+                raise PrivilegeEscalationAttempt(
+                    f"workdir {effective_workdir!r} resolved to {workdir_real!r} "
+                    "which is outside /tmp"
+                )
+
             bwrap_args = self._build_bwrap_args(policy, cmd_args, effective_workdir, bwrap_path)
 
-            # Allowlist env: start with minimal PATH, add caller's explicit vars
             safe_env: dict[str, str] = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
             if env:
                 safe_env.update(env)
