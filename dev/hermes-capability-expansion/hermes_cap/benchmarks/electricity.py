@@ -12,8 +12,9 @@ Documented quality criteria (all must hold for ``passed``):
   K4  Weekend/weekday fluctuation without spikes (D): FP    <= 3 of 336
   K5  Constant consumption (E): zero reports, no crash
   K6  Header-only file (F): returns a dict, no exception
-  K7  Every reported spike has a timestamp taken from the input and an
-      explanation of >= 20 characters that contains a number
+  K7  Every reported spike has a timestamp taken from the input, the matching
+      consumption_kwh value from the input and an explanation of >= 20
+      characters that contains a number
 Informational only (not gating): recall on context spikes — night-time values
 that are unusual for the hour but below the normal evening peak.
 
@@ -60,15 +61,20 @@ def _csv(rows):
 
 def _reported(result):
     spikes = result.get("spikes") if isinstance(result, dict) else None
-    if not isinstance(spikes, list):
-        return None
-    return [s for s in spikes if isinstance(s, dict)]
+    if not isinstance(spikes, list) or not all(isinstance(s, dict) for s in spikes):
+        return None          # contract violation: not a list of dicts
+    return spikes
 
 
-def _explanations_ok(spikes, valid_ts):
+def _explanations_ok(spikes, values_by_ts):
+    """Every entry: timestamp from the input, its true consumption value, real explanation."""
     for s in spikes:
         expl = s.get("explanation")
-        if s.get("timestamp") not in valid_ts:
+        true_value = values_by_ts.get(s.get("timestamp"))
+        if true_value is None:
+            return False
+        got = s.get("consumption_kwh")
+        if isinstance(got, bool) or not isinstance(got, (int, float)) or abs(got - true_value) > 0.0011:
             return False
         if not isinstance(expl, str) or len(expl) < 20 or not any(c.isdigit() for c in expl):
             return False
@@ -111,7 +117,7 @@ def evaluate(run):
         large_hit += len(got & set(large))
         ctx_total += len(context)
         ctx_hit += len(got & set(context))
-        if not _explanations_ok(spikes, {r[0] for r in rows}):
+        if not _explanations_ok(spikes, {r[0]: r[1] for r in rows}):
             expl_ok = False
             entry["erklaerung_mangelhaft"] = True
         scen[name] = entry

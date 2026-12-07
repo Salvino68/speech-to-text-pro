@@ -10,6 +10,7 @@ Security model (F-01 fix):
   - Self-approval by HERMES is cryptographically impossible.
 """
 
+import dataclasses
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -90,6 +91,13 @@ class ApprovalGate:
                     "description": p.description,
                     "required": p.required,
                     "enum_values": p.enum_values,
+                    "default": p.default,
+                    "max_length": p.max_length,
+                    "min_value": p.min_value,
+                    "max_value": p.max_value,
+                    "path_constraint": (
+                        dataclasses.asdict(p.path_constraint) if p.path_constraint else None
+                    ),
                 }
                 for p in cap.parameters
             ],
@@ -112,6 +120,9 @@ class ApprovalGate:
                 "bind_rw": cap.bwrap_policy.bind_rw,
                 "unshare_net": cap.bwrap_policy.unshare_net,
                 "unshare_pid": cap.bwrap_policy.unshare_pid,
+                "unshare_ipc": cap.bwrap_policy.unshare_ipc,
+                "new_session": cap.bwrap_policy.new_session,
+                "die_with_parent": cap.bwrap_policy.die_with_parent,
             },
             "implementation_kind": cap.implementation.kind if cap.implementation else None,
             "implementation_command": (
@@ -148,12 +159,10 @@ class ApprovalGate:
             "implementation_kind": m["implementation_kind"],
             "implementation_command": m["implementation_command"],
         }
-        # Bind the approval to the exact source code whenever a code hash is
-        # recorded. (Key only added when present so that manifests of
-        # capabilities without a code hash keep their previous hash.)
-        if m["implementation_code_sha256"]:
-            hashable["implementation_entrypoint"] = m["implementation_entrypoint"]
-            hashable["implementation_code_sha256"] = m["implementation_code_sha256"]
+        # Entry point and code hash are always part of the hash, so an approval
+        # is bound to the exact source code (None when no code hash is recorded).
+        hashable["implementation_entrypoint"] = m["implementation_entrypoint"]
+        hashable["implementation_code_sha256"] = m["implementation_code_sha256"]
         canonical = json.dumps(hashable, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 

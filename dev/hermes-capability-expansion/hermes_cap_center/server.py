@@ -25,7 +25,7 @@ _HERE = Path(__file__).resolve().parent
 _HERMES_ROOT = _HERE.parent
 sys.path.insert(0, str(_HERMES_ROOT))
 
-from hermes_cap.autonomy.pipeline import BENCHMARKS, Pipeline  # noqa: E402
+from hermes_cap.autonomy.pipeline import BENCHMARKS, Pipeline, QueueFull  # noqa: E402
 from hermes_cap.killswitch import (  # noqa: E402
     is_capability_expansion_enabled, is_shadow_mode_enabled,
 )
@@ -38,6 +38,7 @@ MAX_DESCRIPTION = 4000
 _pipeline: Pipeline = None
 _status_cache = {"at": 0.0, "llm": None}
 _status_lock = threading.Lock()
+_demo_slots = threading.BoundedSemaphore(2)
 
 
 def _git_head() -> str:
@@ -84,6 +85,15 @@ def _job_summary(job: dict) -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "HermesCapabilityCenter/4"
+    timeout = 30                      # socket timeout: slow or stalled clients are dropped
+    allowed_hosts: frozenset = frozenset()
+
+    def _host_ok(self) -> bool:
+        """Fixed Host allowlist (also defeats DNS rebinding)."""
+        if (self.headers.get("Host") or "").lower() in self.allowed_hosts:
+            return True
+        self._send(421, {"error": "unbekannter Host"})
+        return False
 
     def log_message(self, fmt, *args):  # quiet; systemd journal stays readable
         pass
@@ -106,11 +116,12 @@ class Handler(BaseHTTPRequestHandler):
     def _json_body(self):
         """Parsed JSON body, or None after an error response has been sent."""
         # Same-origin JSON only: blocks cross-site form posts from other pages.
-        if "application/json" not in (self.headers.get("Content-Type") or "").lower():
+        media_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media_type != "application/json":
             self._send(415, {"error": "Content-Type application/json erforderlich"})
             return None
         origin = self.headers.get("Origin")
-        if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+        if origin and urlparse(origin).netloc.lower() not in self.allowed_hosts:
             self._send(403, {"error": "fremde Herkunft nicht erlaubt"})
             return None
         try:
@@ -131,6 +142,8 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def do_GET(self):
+        if not self._host_ok():
+            return
         path = urlparse(self.path).path.rstrip("/")
         if path == "":
             self._send(200, (_HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
@@ -156,6 +169,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path.rstrip("/")
         parts = path.split("/")
+        if not self._host_ok():
+            return
         body = self._json_body()
         if body is None:
             return
@@ -171,10 +186,18 @@ class Handler(BaseHTTPRequestHandler):
             enabled, reason = is_capability_expansion_enabled()
             if not enabled:
                 return self._send(423, {"error": f"Kill Switch aktiv: {reason}"})
-            job = _pipeline.start(desc.strip(), acceptance)
+            try:
+                job = _pipeline.start(desc.strip(), acceptance)
+            except QueueFull as exc:
+                return self._send(429, {"error": str(exc)})
             return self._send(202, {"job_id": job["id"]})
         if len(parts) == 5 and parts[1:3] == ["api", "jobs"] and parts[4] == "demo":
-            return self._send(200, _pipeline.demo(parts[3], body.get("input"), body.get("params") or {}))
+            if not _demo_slots.acquire(blocking=False):
+                return self._send(429, {"ok": False, "error": "Es laufen bereits Probelaeufe. Bitte kurz warten."})
+            try:
+                return self._send(200, _pipeline.demo(parts[3], body.get("input"), body.get("params") or {}))
+            finally:
+                _demo_slots.release()
         if len(parts) == 5 and parts[1:3] == ["api", "jobs"] and parts[4] == "approve":
             token, approved_at = body.get("token"), body.get("approved_at")
             if not isinstance(token, str) or not isinstance(approved_at, str):
@@ -190,6 +213,8 @@ def main():
     host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 9090
     _pipeline = Pipeline(DATA_DIR)
+    extra = [h.strip().lower() for h in os.environ.get("HERMES_CAP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    Handler.allowed_hosts = frozenset([f"{host}:{port}".lower()] + extra)
     st = system_status()
     print(f"HERMES Capability Center v4 — {host}:{port}")
     print(f"  Shadow-Modus: {'AKTIV' if st['shadow_mode'] else 'AUS'}"
@@ -197,7 +222,9 @@ def main():
     print(f"  Modell: {st['model'].get('model')} verfuegbar={st['model']['available']}"
           f" | Sandbox={st['sandbox_available']} | Codex={st['codex_available']}"
           f" | MC-Schluessel={st['mc_public_key_configured']}", flush=True)
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    server.serve_forever()
 
 
 if __name__ == "__main__":

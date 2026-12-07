@@ -428,3 +428,100 @@ def test_center_has_no_simulation_templates_or_format_only_approval():
     for needle in ("time.sleep", "PATTERNS", "run_unsandboxed", "uebersprungen", "exec_module"):
         assert needle not in server and needle not in pipeline, needle
     assert "ANTHROPIC_API_KEY" not in server + pipeline
+
+
+# ── findings of the independent Codex review of the framework ────────────────
+
+@needs_bwrap
+def test_unverified_coverage_claim_does_not_skip_validation_or_escape_paths(tmp_path):
+    evil = {**SPEC, "abgedeckt_durch": "gibt.es_nicht", "cap_id": "../../ausserhalb"}
+    p = make(tmp_path, {**HAPPY, "analyse": [json.dumps(evil)] * 2})
+    job = run(p)
+    assert job["status"] == "failed" and job["code"] is None
+    assert not (tmp_path / "ausserhalb").exists() and p.store.list_all() == []
+
+
+@needs_bwrap
+def test_store_refuses_approval_without_valid_signature_and_any_activation(approved_candidate, monkeypatch):
+    from hermes_cap.registry.schema import ApprovalRecord, ApprovalRequired, PrivilegeEscalationAttempt
+    p, job = approved_candidate
+    monkeypatch.delenv("HERMES_MC_PUBLIC_KEY", raising=False)
+    fake = ApprovalRecord(approved_at="2026-12-08T10:00:00Z", approval_token="fake", manifest_hash="x")
+    with pytest.raises(ApprovalRequired):
+        p.store.update_status("text.word_count", "0.1.0", CapabilityStatus.APPROVED,
+                              approval=fake, actor="mission_control")
+    cap = p.store.get("text.word_count", "0.1.0")
+    cap.status = CapabilityStatus.ACTIVE
+    with pytest.raises(PrivilegeEscalationAttempt):
+        p.store.save(cap)                                   # save() is no side door
+    gate = ApprovalGate()
+    key = gate.generate_mc_key()
+    monkeypatch.setenv("HERMES_MC_PUBLIC_KEY", gate.get_public_key_bytes(key).hex())
+    rec = gate.create_approval_record(p.store.get("text.word_count", "0.1.0"), key)
+    assert p.approve(job["id"], rec.approved_at, rec.approval_token)[0] == 200
+    with pytest.raises(PrivilegeEscalationAttempt):
+        p.store.update_status("text.word_count", "0.1.0", CapabilityStatus.ACTIVE)
+    assert p.store.get("text.word_count", "0.1.0").status == CapabilityStatus.APPROVED
+
+
+@needs_bwrap
+def test_capability_cannot_reach_the_test_runner(tmp_path):
+    """Capability runs in its own process: it cannot forge the report or kill it into success."""
+    sx = SandboxExecutor()
+    forge = ("import sys, os\n"
+             "def run(i, p):\n"
+             "    m = sys.modules['__main__']\n"
+             "    if hasattr(m, 'emit'):\n"
+             "        m.emit({'ok': True, 'tests': []})\n"
+             "    os._exit(0)\n")
+    sb = sx.run_tests(forge, TESTS)
+    tests = (sb["result"] or {}).get("tests")
+    assert tests and not any(t["passed"] for t in tests)
+
+
+@needs_bwrap
+def test_tests_overwritten_with_none_are_rejected(tmp_path):
+    hollow = TESTS + "\ntest_a = test_b = test_c = test_d = test_e = test_f = test_g = None\n"
+    p = make(tmp_path, {**HAPPY, "tests": [block(hollow)] * 3})
+    job = run(p)
+    assert job["status"] == "failed" and job["test_report"] is None
+
+
+@pytest.mark.parametrize("src", [
+    "import random\ndef run(a, b):\n    return random._os.listdir('/')\n",
+    "import io\ndef run(a, b):\n    return {'x': io.open('/etc/passwd').read()}\n",
+    "import calendar\ndef run(a, b):\n    return calendar.sys.modules\n",
+    "from random import _os\ndef run(a, b):\n    return {}\n",
+    "from json import *\ndef run(a, b):\n    return {}\n",
+    "def run(a, b):\n    return '{0._x}'.format(a)\n",
+])
+def test_codecheck_rejects_module_reexports(src):
+    assert check_code(src).ok is False
+
+
+def test_review_requires_meaningful_tests_and_full_schema():
+    from hermes_cap.autonomy.codex_review import _valid_verdict
+    ok = {"urteil": "bestanden", "erfuellt_anforderung": True, "tests_aussagekraeftig": True,
+          "sicherheitsbedenken": [], "befunde": [], "begruendung": "ok"}
+    assert _valid_verdict(ok)
+    assert not _valid_verdict({k: v for k, v in ok.items() if k != "befunde"})
+    assert not _valid_verdict({**ok, "befunde": [{"schwere": "egal", "text": "x"}]})
+
+
+def test_manifest_hash_binds_all_sandbox_flags_and_parameter_limits():
+    from hermes_cap.registry.schema import BwrapPolicy, CapabilityDefinition, ParameterDef
+    gate = ApprovalGate()
+    base = lambda **kw: CapabilityDefinition(id="a.b", name="n", version="0.1.0", description="d", **kw)
+    h = gate.manifest_hash(base())
+    assert h != gate.manifest_hash(base(bwrap_policy=BwrapPolicy(unshare_ipc=False)))
+    assert h != gate.manifest_hash(base(bwrap_policy=BwrapPolicy(die_with_parent=False)))
+    p1 = base(parameters=[ParameterDef("x", "integer", "d", default=1, max_value=5)])
+    p2 = base(parameters=[ParameterDef("x", "integer", "d", default=1, max_value=50)])
+    assert gate.manifest_hash(p1) != gate.manifest_hash(p2)
+
+
+def test_benchmark_rejects_contract_violations():
+    from hermes_cap.benchmarks import electricity as b
+    def sloppy(text, params):   # right timestamps would not matter: no consumption value
+        return {"spikes": [{"timestamp": "2025-03-04T13:00:00", "explanation": "Irgendein Text mit 1 Zahl darin"}]}
+    assert b.evaluate(sloppy)["kriterien"]["K7_erklaerungen_vollstaendig"] is False

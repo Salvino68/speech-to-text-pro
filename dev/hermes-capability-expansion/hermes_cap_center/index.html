@@ -231,6 +231,10 @@ function renderDetail(j){
         return el("tr", {}, [el("td",{text:t.name}), el("td",{text:t.kategorie}), el("td",{text:t.doc}), el("td",{class: t.passed ? "p" : "f", text: t.passed ? "bestanden" : "FEHLER: " + t.detail})]); }))));
     } else kids.push(el("p", {class:"f", text:"Sandbox-Lauf fehlgeschlagen: " + tr.error}));
     if (j.mutation_report) kids.push(el("p", {class:"small muted", text:"Aussagekraft der Tests: gegen zwei Leerimplementierungen ausgeführt – " + Object.keys(j.mutation_report).map(function(k){ return k + ": " + (j.mutation_report[k].faelschlich_bestanden.length ? j.mutation_report[k].faelschlich_bestanden.length + " fälschlich bestanden" : "alle relevanten Tests schlagen fehl"); }).join("; ")}));
+    (j.test_revisions || []).forEach(function(r, i){
+      kids.push(det("trev" + i, "Testkorrektur " + (i+1) + " durch das Modell (" + fmtTime(r.time) + ") – wurde dem unabhängigen Prüfer vorgelegt", [
+        kv("Begründung des Modells", r.grund), el("h3",{text:"Vorher"}), el("pre",{class:"code", text:r.vorher}), el("h3",{text:"Nachher"}), el("pre",{class:"code", text:r.nachher})]));
+    });
     var b = j.benchmark;
     if (b) {
       kids.push(el("h3",{text:"Unabhängiger Abnahme-Benchmark (handgeschriebene Testdaten, dem Modell unbekannt)"}));

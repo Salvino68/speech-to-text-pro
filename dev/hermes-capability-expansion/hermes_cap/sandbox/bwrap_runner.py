@@ -259,17 +259,8 @@ class BwrapRunner:
             if env:
                 safe_env.update(env)
 
-            preexec = None
             if enforce_rlimits:
-                cpu = max(1, int(resource_limits.max_cpu_seconds))
-                mem = int(resource_limits.max_memory_mb) * 1024 * 1024
-
-                def preexec():  # runs in the child before exec; limits are inherited
-                    import resource
-                    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
-                    resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
-                    resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024,) * 2)
-                    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                return self._run_limited(bwrap_args, resource_limits, safe_env, effective_workdir)
 
             result = subprocess.run(
                 bwrap_args,
@@ -279,7 +270,6 @@ class BwrapRunner:
                 timeout=resource_limits.timeout_seconds,
                 env=safe_env,
                 cwd=effective_workdir,
-                preexec_fn=preexec,
             )
 
             total_output = len(result.stdout.encode()) + len(result.stderr.encode())
@@ -293,4 +283,55 @@ class BwrapRunner:
                 "stdout": result.stdout,
                 "stderr": result.stderr,
                 "returncode": result.returncode,
+            }
+
+    @staticmethod
+    def _run_limited(bwrap_args, limits: ResourceLimits, env: dict, cwd: str) -> dict:
+        """
+        Run with kernel limits for model-generated code:
+          * rlimits: CPU seconds, address space, file size (also bounds stdout/stderr,
+            which go to files instead of being buffered in the service process),
+          * if available, a transient systemd scope limiting the whole process
+            tree (tasks, memory) — rlimits alone are per process.
+        """
+        cpu = max(1, int(limits.max_cpu_seconds))
+        mem = int(limits.max_memory_mb) * 1024 * 1024
+        cap_bytes = int(limits.max_output_bytes)
+
+        def preexec():  # runs in the child before exec; limits are inherited
+            import resource
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
+            resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (cap_bytes, cap_bytes))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+        cmd = list(bwrap_args)
+        systemd_run = shutil.which("systemd-run")
+        if systemd_run and os.environ.get("XDG_RUNTIME_DIR") and not os.environ.get("HERMES_NO_SCOPE"):
+            cmd = [systemd_run, "--user", "--scope", "--quiet", "--collect",
+                   "-p", "TasksMax=64", "-p", f"MemoryMax={int(limits.max_memory_mb)}M",
+                   "-p", "MemorySwapMax=0", "--"] + cmd
+            env = {**env, "XDG_RUNTIME_DIR": os.environ["XDG_RUNTIME_DIR"]}
+            if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+                env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=subprocess.DEVNULL,
+                                    env=env, cwd=cwd, preexec_fn=preexec, start_new_session=True)
+            try:
+                proc.wait(timeout=limits.timeout_seconds)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, 9)
+                except OSError:
+                    proc.kill()
+                proc.wait()
+                raise
+            if out.tell() + err.tell() >= cap_bytes:
+                raise ValueError(f"output reached the limit of {cap_bytes} bytes")
+            out.seek(0)
+            err.seek(0)
+            return {
+                "stdout": out.read().decode("utf-8", "replace"),
+                "stderr": err.read().decode("utf-8", "replace"),
+                "returncode": proc.returncode,
             }

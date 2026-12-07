@@ -13,6 +13,7 @@ Rules:
 """
 
 import ast
+import re
 from dataclasses import dataclass, field
 
 ALLOWED_IMPORTS = frozenset({
@@ -20,9 +21,24 @@ ALLOWED_IMPORTS = frozenset({
     "itertools", "functools", "io", "string", "textwrap", "decimal",
     "fractions", "random", "typing", "dataclasses", "heapq", "bisect",
     "operator", "enum", "hashlib", "base64", "binascii", "difflib",
-    "unicodedata", "calendar", "zoneinfo", "copy", "numbers", "html",
-    "urllib.parse", "ipaddress", "uuid", "struct", "array", "cmath", "abc",
+    "unicodedata", "calendar", "copy", "numbers", "html",
+    "urllib.parse", "struct", "array", "cmath", "abc",
     "__future__",
+})
+
+# Attribute names that must never be touched on any object: stdlib modules
+# re-export os/sys (random._os, calendar.sys, io.open ...), which would give
+# generated code a way around the import allowlist.
+FORBIDDEN_ATTRS = frozenset({
+    "os", "sys", "subprocess", "socket", "importlib", "builtins", "pathlib", "shutil",
+    "ctypes", "signal", "threading", "multiprocessing", "posix", "posixpath", "nt",
+    "warnings", "linecache", "tokenize", "codecs", "tempfile", "glob", "fnmatch",
+    "pickle", "marshal", "shelve", "runpy", "pkgutil", "inspect", "gc", "atexit",
+    "open", "open_code", "FileIO", "popen", "system", "spawn", "fork", "kill",
+    "environ", "modules", "path_hooks", "meta_path", "exit", "remove", "unlink",
+    "rmdir", "mkdir", "makedirs", "listdir", "scandir", "walk", "chdir", "getenv",
+    "putenv", "execv", "execve", "startfile", "load_module", "import_module",
+    "request", "urlopen", "urlretrieve", "gettrace", "settrace", "setprofile",
 })
 
 FORBIDDEN_NAMES = frozenset({
@@ -68,20 +84,27 @@ def check_code(source: str, *, require_run: bool = True, extra_imports=()) -> Co
             res.imports.append(mod)
             if node.level or not _import_ok(mod):
                 res.violations.append(f"Zeile {node.lineno}: Import aus '{mod or '.'}' nicht erlaubt")
+            for alias in node.names:
+                if alias.name == "*" or alias.name.startswith("_") or alias.name in FORBIDDEN_ATTRS:
+                    res.violations.append(
+                        f"Zeile {node.lineno}: Import von '{alias.name}' aus '{mod}' nicht erlaubt")
         elif isinstance(node, ast.Name):
             if node.id in FORBIDDEN_NAMES:
                 res.violations.append(f"Zeile {node.lineno}: '{node.id}' ist nicht erlaubt")
             elif node.id.startswith("__") and node.id.endswith("__") and node.id != "__name__":
                 res.violations.append(f"Zeile {node.lineno}: Dunder-Name '{node.id}' nicht erlaubt")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__"):
+            if node.attr.startswith("_"):
                 res.violations.append(
-                    f"Zeile {node.lineno}: Dunder-Attribut '.{node.attr}' nicht erlaubt")
+                    f"Zeile {node.lineno}: privates Attribut '.{node.attr}' nicht erlaubt")
+            elif node.attr in FORBIDDEN_ATTRS:
+                res.violations.append(
+                    f"Zeile {node.lineno}: Attribut '.{node.attr}' nicht erlaubt")
         elif isinstance(node, (ast.Global, ast.Nonlocal)):
             pass
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             # getattr-free dunder smuggling via str.format / f-string attribute access
-            if "__" in node.value and any(
+            if re.search(r"[.\[]\s*_", node.value) and "{" in node.value or any(
                 k in node.value for k in ("__class__", "__globals__", "__builtins__",
                                           "__subclasses__", "__import__", "__mro__")
             ):

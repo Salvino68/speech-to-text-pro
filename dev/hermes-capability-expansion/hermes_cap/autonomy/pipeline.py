@@ -76,6 +76,13 @@ POLICY_BLOCKS = (
 BENCHMARKS = {"electricity": "hermes_cap/benchmarks/electricity.py"}
 
 
+MAX_QUEUED_JOBS = 20
+
+
+class QueueFull(Exception):
+    pass
+
+
 class Blocked(Exception):
     """The job cannot be worked on (policy, missing model/sandbox, infeasible)."""
 
@@ -318,25 +325,38 @@ class Pipeline:
         self.caps_dir = self.data_dir / "capabilities"
         self.caps_dir.mkdir(exist_ok=True)
         self.jobs = JobStore(self.data_dir / "jobs")
-        self.store = CapabilityStore(str(self.data_dir / "registry.json"))
+        self.gate = ApprovalGate()
+        self.store = CapabilityStore(str(self.data_dir / "registry.json"),
+                                     approval_verifier=self._verify_record, allow_activation=False)
         self.audit = AuditLog(str(self.data_dir / "audit.jsonl"))
         if not self.audit.log_path.exists() or self.audit.log_path.stat().st_size == 0:
             self.audit.initialize()
         self.llm = llm or LLMClient()
         self.sandbox = sandbox or SandboxExecutor()
         self.reviewer = reviewer or CodexReviewer()
-        self.gate = ApprovalGate()
         self.source_root = Path(source_root) if source_root else Path(__file__).resolve().parents[2]
         self._worker_lock = threading.Lock()
+        self._approve_lock = threading.Lock()
         self._audit_lock = threading.Lock()
 
     # ── small helpers ────────────────────────────────────────────────────────
+
+    def _verify_record(self, cap, approval) -> tuple:
+        """Used by the store for every transition to APPROVED: Ed25519, fail closed."""
+        enabled, reason = is_capability_expansion_enabled()
+        if not enabled:
+            return False, f"Kill Switch aktiv: {reason}"
+        if approval is None or approval.signature_algorithm != "ed25519":
+            return False, "kein Ed25519-Freigabedatensatz"
+        return self.gate.verify_approval(cap, approval.approval_token, approval.approved_at,
+                                         self.mc_public_key())
 
     def _event(self, job: dict, type_: str, title: str, detail: str = "") -> None:
         job["events"].append({"time": _now(), "type": type_, "title": title, "detail": detail})
         self.jobs.save(job)
 
     def _stage(self, job: dict, stage: str) -> None:
+        self._check_killswitch()          # before every model call, sandbox run and transition
         job["stage"] = stage
         job["stage_since"] = _now()
         self.jobs.save(job)
@@ -395,7 +415,7 @@ class Pipeline:
             "code": None, "code_sha256": None, "code_history": [],
             "tests_source": None, "test_report": None, "mutation_report": None,
             "security_check": None, "benchmark": None, "demo": None,
-            "verified": False, "rounds": 0,
+            "verified": False, "rounds": 0, "test_revisions": [],
             "review": None, "manifest": None, "manifest_hash": None,
             "artifacts": None,
             "approval": {"state": "keine", "verified": False, "detail":
@@ -405,6 +425,9 @@ class Pipeline:
         return job
 
     def start(self, description: str, acceptance: Optional[str] = None) -> dict:
+        waiting = sum(1 for j in self.jobs.list() if j["status"] in ("queued", "running"))
+        if waiting >= MAX_QUEUED_JOBS:
+            raise QueueFull(f"Es warten bereits {waiting} Auftraege. Bitte spaeter erneut beauftragen.")
         job = self.new_job(description, acceptance)
         threading.Thread(target=self.run, args=(job["id"],), daemon=True).start()
         return job
@@ -507,6 +530,12 @@ class Pipeline:
             res = self._ask(job, "analyse", "Anforderung verstehen und Loesung entwerfen",
                             _SYS_ANALYSE, user, json_format=True, max_tokens=6000)
             spec = extract_json(res.text)
+            known = {c["id"] for c in existing}
+            if isinstance(spec, dict) and spec.get("abgedeckt_durch") in known \
+                    and isinstance(spec.get("verstaendnis"), str) and spec["verstaendnis"].strip():
+                break                      # verified coverage claim: no development follows
+            if isinstance(spec, dict):
+                spec["abgedeckt_durch"] = None   # unverified claim is ignored, full validation applies
             problem = self._spec_problem(spec)
             if not problem:
                 break
@@ -519,7 +548,7 @@ class Pipeline:
         self._event(job, "VERSTANDEN", "Anforderung verstanden", spec["verstaendnis"])
 
         covered = spec.get("abgedeckt_durch")
-        if covered and any(c["id"] == covered for c in existing):
+        if covered:
             job["cap_id"] = covered
             self._event(job, "ABGEDECKT", f"Bereits abgedeckt durch {covered}",
                         spec.get("abdeckung_begruendung", ""))
@@ -542,7 +571,7 @@ class Pipeline:
             return "Feld machbar fehlt oder ist kein boolean"
         if not isinstance(spec.get("verstaendnis"), str) or not spec["verstaendnis"].strip():
             return "Feld verstaendnis fehlt"
-        if spec["machbar"] is False or spec.get("abgedeckt_durch"):
+        if spec["machbar"] is False:
             return ""
         for key in ("faehigkeitsluecke", "cap_id", "name", "nutzen", "eingabeformat",
                     "ausgabeformat", "beispiel_eingabe"):
@@ -610,6 +639,8 @@ class Pipeline:
 
     def _tests_problem(self, tests: str) -> str:
         names, cats = read_test_categories(tests)
+        if len(set(names)) != len(names):
+            return "doppelte Testnamen"
         if len(names) < MIN_TESTS:
             return f"nur {len(names)} Tests, mindestens {MIN_TESTS} erforderlich"
         missing = [n for n in names if cats.get(n) not in CATEGORIES]
@@ -628,9 +659,12 @@ class Pipeline:
             self._stage(job, f"Sandbox: Tests gegen Leerimplementierung {stub}")
             sb = self.sandbox.run_tests("def run(input_text, params):\n    return {}\n", tests, stub)
             results = (sb.get("result") or {}).get("tests")
-            if results is None:
+            if results is None or sb.get("returncode") != 0:
                 return False, report, ("Testdatei laesst sich in der Sandbox nicht laden: "
                                        + str(sb.get("error") or (sb.get("result") or {}).get("error")))
+            if [t["name"] for t in results] != read_test_categories(tests)[0]:
+                return False, report, ("Die ausgefuehrten Tests stimmen nicht mit den deklarierten "
+                                       "Testfunktionen ueberein (Tests wurden entfernt oder ueberschrieben).")
             wrongly = [t["name"] for t in results if t["passed"]
                        and not (stub == "stub_error" and cats.get(t["name"]) == "fehlerfall")]
             report[stub] = {"tests": len(results), "faelschlich_bestanden": wrongly}
@@ -681,9 +715,14 @@ class Pipeline:
         result = sb.get("result") or {}
         report = {"sandbox": {k: sb[k] for k in ("sandbox", "network", "returncode", "duration_s")},
                   "tests": result.get("tests"), "error": sb.get("error") or result.get("error")}
-        if report["tests"] is None:
+        if report["tests"] is None or sb.get("returncode") != 0:
+            report["tests"] = None
             return False, report, ("Code oder Tests liessen sich in der Sandbox nicht ausfuehren: "
                                    f"{report['error']}\n{sb.get('stderr', '')[-600:]}")
+        if [t["name"] for t in report["tests"]] != read_test_categories(tests)[0]:
+            report["error"] = "Ausgefuehrte Tests stimmen nicht mit den deklarierten Tests ueberein."
+            report["tests"] = None
+            return False, report, report["error"]
         failed = [t for t in report["tests"] if not t["passed"]]
         report["passed"] = len(report["tests"]) - len(failed)
         report["failed"] = len(failed)
@@ -770,6 +809,8 @@ class Pipeline:
                 if new_tests and len(read_test_categories(new_tests)[0]) < old_n:
                     new_tests, problem = None, "Testanzahl wurde verringert"
                 if new_tests:
+                    job["test_revisions"].append({"time": _now(), "grund": reason,
+                                                  "vorher": tests, "nachher": new_tests})
                     tests = new_tests
                     test_revisions += 1
                     job["tests_source"] = tests
@@ -810,7 +851,12 @@ class Pipeline:
         return f"0.{max(minors) + 1 if minors else 1}.0"
 
     def _write_artifacts(self, job: dict) -> Path:
-        target = self.caps_dir / job["cap_id"] / job["version"]
+        if not re.fullmatch(r"[a-z][a-z0-9_]{1,30}\.[a-z][a-z0-9_]{1,50}", job["cap_id"] or "") \
+                or not re.fullmatch(r"0\.\d{1,4}\.0", job["version"] or ""):
+            raise Failed("Unzulaessige Faehigkeits-ID oder Version - nichts wird gespeichert.")
+        target = (self.caps_dir / job["cap_id"] / job["version"]).resolve()
+        if self.caps_dir.resolve() not in target.parents:
+            raise Failed("Zielpfad liegt ausserhalb des Artefaktverzeichnisses.")
         target.mkdir(parents=True, exist_ok=True)
         (target / "capability.py").write_text(job["code"], encoding="utf-8")
         (target / "tests.py").write_text(job["tests_source"], encoding="utf-8")
@@ -884,7 +930,7 @@ class Pipeline:
             self._stage(job, "Unabhaengige Pruefung durch Codex laeuft")
             reports = {"test_report": job["test_report"], "mutation_report": job["mutation_report"],
                        "benchmark": job["benchmark"], "security_check": job["security_check"],
-                       "probelauf": job["demo"]}
+                       "probelauf": job["demo"], "test_revisionen": job["test_revisions"]}
             review = self.reviewer.review(requirement, spec, job["code"], job["tests_source"], reports)
             review["code_sha256"] = job["code_sha256"]
             review["time"] = _now()
@@ -922,6 +968,7 @@ class Pipeline:
             self._demo(job, spec, code)
             self._version_and_register(job, spec, code, tests)
 
+        self._stage(job, "Vorlage an Mission Control")
         self._write_artifacts(job)
         self._git_commit(job, f"{job['cap_id']}@{job['version']} Pruefbericht (Auftrag {job['id']})")
         self.store.update_status(job["cap_id"], job["version"], CapabilityStatus.PENDING_REVIEW,
@@ -992,6 +1039,10 @@ class Pipeline:
 
     def approve(self, job_id: str, approved_at: str, token: str, notes: str = "") -> tuple:
         """Fail-closed Mission Control approval. Returns (http_status, body)."""
+        with self._approve_lock:           # read-check-write of job and registry as one unit
+            return self._approve(job_id, approved_at, token, notes)
+
+    def _approve(self, job_id: str, approved_at: str, token: str, notes: str) -> tuple:
         job = self.jobs.get(job_id)
         if not job:
             return 404, {"ok": False, "error": "Auftrag nicht gefunden"}
@@ -1027,8 +1078,11 @@ class Pipeline:
         record = ApprovalRecord(approved_by="mission_control", approved_at=approved_at,
                                 approval_token=token, manifest_hash=self.gate.manifest_hash(cap),
                                 notes=str(notes)[:1000], signature_algorithm="ed25519")
-        self.store.update_status(cap.id, cap.version, CapabilityStatus.APPROVED,
-                                 approval=record, actor="mission_control")
+        try:
+            self.store.update_status(cap.id, cap.version, CapabilityStatus.APPROVED,
+                                     approval=record, actor="mission_control")
+        except Exception as exc:  # noqa: BLE001 - the store re-verifies; any refusal is final
+            return refuse(403, f"Register hat die Freigabe verweigert: {exc}")
         shadow, _ = is_shadow_mode_enabled()
         job["approval"] = {"state": "freigegeben", "verified": True, "approved_at": approved_at,
                            "detail": "Ed25519-Signatur von Mission Control gueltig."}
