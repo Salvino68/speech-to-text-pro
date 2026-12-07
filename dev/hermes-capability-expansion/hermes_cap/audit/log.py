@@ -30,6 +30,15 @@ from typing import Optional
 
 GENESIS_HASH = "0" * 64   # sentinel prev_hash for the inception entry
 
+# LOW-02: Checkpoint separation requirement.
+# The external checkpoint file MUST reside on a physically separate medium
+# from the main log file (different disk, read-only filesystem, or WORM storage).
+# If both files share the same filesystem, an attacker with write access to that
+# filesystem can forge a consistent checkpoint/log pair that passes verify_chain().
+# This constant is referenced by the production deployment checklist.
+# Configure via: AuditLog(log_path=..., checkpoint_path="/mnt/readonly/audit.checkpoint")
+CHECKPOINT_MUST_BE_ON_SEPARATE_MEDIUM: bool = True  # enforce in deployment
+
 
 class AuditLog:
     """
@@ -175,8 +184,20 @@ class AuditLog:
         Append a new entry to the log. Updates the checkpoint after every write.
         This is the only write operation on the main log file.
 
+        Raises RuntimeError if initialize() has not been called first.
         Returns the appended entry dict.
         """
+        # LOW-01 fix: enforce initialize() precondition.
+        # The first entry must be log_inception; calling append() on an
+        # uninitialized log would silently create a chain without the mandatory
+        # inception entry, defeating rollback detection.
+        existing = self.read_all()
+        if not existing or existing[0].get("event") != "log_inception":
+            raise RuntimeError(
+                "AuditLog not initialized. Call initialize() before append(). "
+                "The first log entry must be 'log_inception'."
+            )
+
         entry: dict = {
             "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "event": event,

@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 
+from hermes_cap.killswitch import is_capability_expansion_enabled
 from hermes_cap.registry.schema import (
     ApprovalRecord,
     CapabilityDefinition,
@@ -211,6 +212,11 @@ class ApprovalGate:
         HERMES holds only public_key_bytes — it cannot forge an approval.
         Any field in any failure path returns (False, reason) — no silent failures.
         """
+        # Kill switch: central deactivation of the entire Capability Expansion (Point 7).
+        enabled, ks_reason = is_capability_expansion_enabled()
+        if not enabled:
+            return False, ks_reason
+
         if cap.status != CapabilityStatus.ACTIVE:
             return False, (
                 f"capability status is {cap.status.value!r}, must be 'active'"
