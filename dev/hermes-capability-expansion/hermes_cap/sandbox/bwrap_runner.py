@@ -63,6 +63,13 @@ DENIED_PATHS: frozenset[str] = frozenset({
     "/var/run/docker.sock",
 })
 
+# Minimal system paths always bind-mounted RO so any executable can run.
+# These are all within ALLOWED_BIND_RO_PREFIXES; existence is checked at runtime.
+MINIMAL_BIND_RO_DEFAULTS: tuple[str, ...] = (
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/libx32",
+    "/etc/alternatives", "/etc/ssl",
+)
+
 
 def _is_under_prefix(canonical: str, prefixes: frozenset[str]) -> bool:
     """Return True if canonical path equals or is a child of any prefix."""
@@ -147,11 +154,27 @@ class BwrapRunner:
         # Minimal /proc and /dev (always allowed, controlled by bwrap itself)
         args += ["--proc", "/proc", "--dev", "/dev"]
 
-        # Read-only bind mounts — validated against allowlist
+        # Fresh writable tmpfs at /tmp so commands can write there freely.
+        # The workdir bind-mount (applied below) overlays the specific workdir path.
+        args += ["--tmpfs", "/tmp"]
+
+        # Minimal system paths always present so any executable can run.
+        # Existence checked at runtime; symlinks resolved by validate_bind_path.
+        for path in MINIMAL_BIND_RO_DEFAULTS:
+            try:
+                validated = validate_bind_path(path, rw=False)
+                if os.path.exists(validated):
+                    args += ["--ro-bind", validated, validated]
+            except Exception:
+                pass  # path not on this system; skip
+
+        # Additional read-only bind mounts from policy — validated against allowlist
+        seen_ro = set(MINIMAL_BIND_RO_DEFAULTS)
         for path in policy.bind_ro:
             validated = validate_bind_path(path, rw=False)
-            if os.path.exists(validated):
+            if validated not in seen_ro and os.path.exists(validated):
                 args += ["--ro-bind", validated, validated]
+                seen_ro.add(validated)
 
         # workdir is always rw (it's a fresh tempdir under /tmp — allowed)
         workdir_canonical = os.path.realpath(workdir)
