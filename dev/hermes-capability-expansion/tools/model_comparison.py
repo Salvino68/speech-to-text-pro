@@ -18,7 +18,7 @@ touch the running Capability Center service. Every run uses
 Model access goes through Mission Control's model_coordinator.hintergrund_chat
 for every model (local and cloud), so JARVIS keeps priority throughout.
 
-Usage:  model_comparison.py <out_dir> <runs_per_model> <model> [<model> ...]
+Usage:  see main().
 """
 
 import json
@@ -198,8 +198,10 @@ def wait_for_idle_center():
         time.sleep(60)
 
 
-def one_run(out_dir: Path, model: str, idx: int, commit: str) -> dict:
-    wait_for_idle_center()
+def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
+            exclusive: bool = True) -> dict:
+    if exclusive:
+        wait_for_idle_center()
     safe = model.replace(":", "_").replace("/", "_")
     data_dir = out_dir / f"{safe}_run{idx}"
     before = {"hermes_geladen": loaded(11434), "sprache_geladen": loaded(11436),
@@ -217,7 +219,8 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str) -> dict:
     calls = job["model"]["calls"]
     b = job.get("benchmark") or {}
     return {
-        "model": model, "run": idx, "framework_commit": commit, "started": start_iso,
+        "model": model, "run": idx, "phase": phase, "framework_commit": commit, "started": start_iso,
+        "parallel_zum_dienst": not exclusive,
         "status": job["status"], "status_reason": job["status_reason"][:400],
         "erfolg_pipeline": job["status"] == "awaiting_approval",
         "benchmark_bestanden": bool(b.get("passed")),
@@ -241,25 +244,66 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str) -> dict:
     }
 
 
+def rank_key(r: dict) -> tuple:
+    """
+    Ranking fixed BEFORE any run (higher is better), applied to the prescreen run:
+      1. full pipeline success (tests, benchmark and Codex review passed)
+      2. independent benchmark passed
+      3. number of benchmark criteria met (0..7)
+      4. F1 of precision and recall on the benchmark
+      5. shorter total development time
+    """
+    p, rc = r.get("precision") or 0.0, r.get("recall_grosse_spitzen") or 0.0
+    f1 = 2 * p * rc / (p + rc) if p + rc else 0.0
+    met = 7 - len(r["kriterien_verletzt"]) if r.get("precision") is not None else 0
+    return (bool(r.get("erfolg_pipeline")), bool(r.get("benchmark_bestanden")), met,
+            round(f1, 3), -(r.get("dauer_gesamt_s") or 10 ** 9))
+
+
+def record(out_dir: Path, model: str, idx: int, commit: str, phase: str, exclusive: bool) -> dict:
+    print(f"[{datetime.now():%d. %H:%M:%S}] start {phase} {model} run {idx}", flush=True)
+    try:
+        res = one_run(out_dir, model, idx, commit, phase, exclusive)
+    except Exception as exc:  # noqa: BLE001 - recorded, comparison continues
+        res = {"model": model, "run": idx, "phase": phase, "status": "harness_error",
+               "status_reason": f"{type(exc).__name__}: {exc}", "kriterien_verletzt": []}
+    with open(out_dir / "results.jsonl", "a") as fh:
+        fh.write(json.dumps(res, ensure_ascii=False) + "\n")
+    print(f"[{datetime.now():%d. %H:%M:%S}] {model} run {idx}: {res['status']} "
+          f"P={res.get('precision')} R={res.get('recall_grosse_spitzen')} "
+          f"{res.get('dauer_gesamt_s')} s", flush=True)
+    return res
+
+
 def main():
-    out_dir, runs, models = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+    """
+    model_comparison.py <out_dir> <top_n> <extra_runs> --cloud <m>... --local <m>...
+
+    Phase 1a  prescreen, one run per cloud model. Cloud models use no local GPU, so this
+              phase may overlap with the service's own queue (flagged in every result).
+    Phase 1b  prescreen, one run per local model - only while the service is idle.
+    Phase 2   the top_n models by rank_key get extra_runs further runs each, round-robin,
+              only while the service is idle.
+    """
+    out_dir, top_n, extra = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+    rest = sys.argv[4:]
+    cloud = rest[rest.index("--cloud") + 1:rest.index("--local")]
+    local = rest[rest.index("--local") + 1:]
     out_dir.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%h"],
                             capture_output=True, text=True).stdout.strip()
-    results_file = out_dir / "results.jsonl"
-    for idx in range(1, runs + 1):          # round-robin: no model gets only one time of day
-        for model in models:
-            print(f"[{datetime.now():%H:%M:%S}] start {model} run {idx}", flush=True)
-            try:
-                res = one_run(out_dir, model, idx, commit)
-            except Exception as exc:  # noqa: BLE001 - recorded, comparison continues
-                res = {"model": model, "run": idx, "status": "harness_error",
-                       "status_reason": f"{type(exc).__name__}: {exc}"}
-            with open(results_file, "a") as fh:
-                fh.write(json.dumps(res, ensure_ascii=False) + "\n")
-            print(f"[{datetime.now():%H:%M:%S}] {model} run {idx}: {res['status']} "
-                  f"P={res.get('precision')} R={res.get('recall_grosse_spitzen')} "
-                  f"{res.get('dauer_gesamt_s')} s", flush=True)
+    pre = [record(out_dir, m, 1, commit, "vorauswahl", exclusive=False) for m in cloud]
+    pre += [record(out_dir, m, 1, commit, "vorauswahl", exclusive=True) for m in local]
+    ranked = sorted(pre, key=rank_key, reverse=True)
+    top = [r["model"] for r in ranked[:top_n]]
+    (out_dir / "vorauswahl.json").write_text(json.dumps({
+        "rangfolge": [{"model": r["model"], "rang_schluessel": list(rank_key(r)),
+                       "status": r["status"]} for r in ranked],
+        "ausgewaehlt": top}, ensure_ascii=False, indent=1))
+    print("VORAUSWAHL:", top, flush=True)
+    for idx in range(2, 2 + extra):
+        for m in top:
+            record(out_dir, m, idx, commit, "hauptvergleich", exclusive=True)
     print("FERTIG", flush=True)
 
 
