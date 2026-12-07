@@ -372,6 +372,7 @@ class Pipeline:
         self._event(job, "MODELL", f"Modellantwort: {title}",
                     f"{res.model} · {res.prompt_tokens} Eingabe-Token · {res.completion_tokens} "
                     f"erzeugte Token · {res.duration_s:.1f} s"
+                    + (" · Antwort am Token-Limit abgeschnitten" if res.truncated else "")
                     + (f" · {res.interruptions}× fuer JARVIS unterbrochen" if res.interruptions else ""))
         self._audit("llm_call", job, "ok", call)
         return res
@@ -582,7 +583,7 @@ class Pipeline:
         for attempt in (1, 2, 3):
             res = self._ask(job, "code", "Programmcode schreiben", _SYS_CODE,
                             user + (f"\n\nDein voriger Versuch wurde abgelehnt: {problem}" if problem else ""),
-                            max_tokens=12000)
+                            max_tokens=16000, think=attempt == 1)
             code, problem = self._checked_source(job, res.text, "Code", True)
             if code:
                 self._set_code(job, code, "Erster Entwurf des Modells")
@@ -660,7 +661,7 @@ class Pipeline:
             res = self._ask(job, "tests", "Unabhaengige Tests schreiben (ohne Kenntnis des Codes)",
                             _SYS_TESTS,
                             user + (f"\n\nDeine vorige Testdatei wurde abgelehnt: {problem}" if problem else ""),
-                            max_tokens=12000)
+                            max_tokens=16000, think=attempt == 1)
             tests, problem = self._accept_tests(job, res.text)
             if tests:
                 names, cats = read_test_categories(tests)
@@ -756,7 +757,8 @@ class Pipeline:
             if stage != "tests" or test_revisions >= MAX_TEST_REVISIONS:
                 user += "\n\nHinweis: In dieser Runde ist nur eine Korrektur des CODES zulaessig (SCHULD: code)."
             res = self._ask(job, "reparatur", f"Fehler analysieren und korrigieren (Runde {rnd})",
-                            _SYS_REPAIR, user, max_tokens=12000, temperature=0.3)
+                            _SYS_REPAIR, user, max_tokens=16000, temperature=0.3,
+                            think=rnd % 2 == 1)
             blame = re.search(r"SCHULD:\s*(code|test)", res.text, re.I)
             reason = re.search(r"GRUND:\s*(.+)", res.text)
             reason = reason.group(1).strip()[:600] if reason else "(keine Begruendung)"

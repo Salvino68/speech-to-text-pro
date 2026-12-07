@@ -40,6 +40,7 @@ class LLMResult:
     duration_s: float
     interruptions: int
     thinking_chars: int
+    truncated: bool = False
 
     def evidence(self) -> dict:
         return {
@@ -49,6 +50,7 @@ class LLMResult:
             "duration_s": round(self.duration_s, 1),
             "jarvis_interruptions": self.interruptions,
             "thinking_chars": self.thinking_chars,
+            "truncated": self.truncated,
         }
 
 
@@ -152,7 +154,10 @@ class LLMClient:
         msg = resp.get("message") or {}
         text = (msg.get("content") or "").strip()
         if not text:
-            raise LLMUnavailable("Modell lieferte eine leere Antwort")
+            if resp.get("done_reason") == "length":
+                text = "(Antwort leer: Token-Limit waehrend des Nachdenkens erreicht)"
+            else:
+                raise LLMUnavailable("Modell lieferte eine leere Antwort")
         return LLMResult(
             text=text,
             model=resp.get("model") or mc.HERMES_MODELL,
@@ -161,4 +166,5 @@ class LLMClient:
             duration_s=time.monotonic() - started,
             interruptions=int(resp.get("hermes_unterbrechungen") or 0),
             thinking_chars=len(msg.get("thinking") or ""),
+            truncated=resp.get("done_reason") == "length",
         )
