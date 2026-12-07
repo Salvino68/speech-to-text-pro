@@ -50,7 +50,7 @@ except ImportError as _e:
     _IMPORT_ERROR = str(_e)
 
 # ── Configuration ───────────────────────────────────────────────────────────────
-REGISTRY_PATH = Path("/home/andreas/AI_Pipeline/DEV/HERMES_ACTIVE_CAPABILITY_REGISTRY.json")
+REGISTRY_PATH = _HERMES_ROOT / "hermes_cap_center" / "capability_registry.json"
 WRAPPERS_DIR  = _HERMES_ROOT / "hermes_cap" / "autonomy" / "wrappers"
 HAS_ANTHROPIC = bool(os.environ.get("ANTHROPIC_API_KEY"))
 HAS_BWRAP     = shutil.which("bwrap") is not None
