@@ -174,8 +174,11 @@ class TestProcessIsolation:
     @pytest.mark.skipif(not BWRAP_AVAILABLE, reason="bwrap required for live PID test")
     def test_pid_namespace_active(self, runner, limits):
         """With unshare_pid=True, PID 1 inside the sandbox is not the host init."""
+        # /proc must NOT be in bind_ro: binding the host /proc would override bwrap's
+        # --proc /proc and leak the host PID namespace into the sandbox.
+        # bwrap creates a fresh proc for the new PID namespace automatically.
         policy = BwrapPolicy(
-            bind_ro=["/usr", "/lib", "/lib64", "/bin", "/proc"],
+            bind_ro=["/usr", "/lib", "/lib64", "/bin"],
             unshare_net=True,
             unshare_pid=True,
         )

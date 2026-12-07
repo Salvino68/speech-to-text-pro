@@ -43,9 +43,9 @@ ALLOWED_BIND_RO_PREFIXES: frozenset[str] = frozenset({
     "/sbin",
     "/etc/alternatives",
     "/etc/ssl",
-    "/proc",
-    "/dev",
-    "/sys",
+    # /proc, /dev, /sys are intentionally excluded: they must never be bind-mounted
+    # from the host (that would leak host kernel state / PID namespace info into the
+    # sandbox).  bwrap handles them via --proc /proc and --dev /dev.
 })
 
 ALLOWED_BIND_RW_PREFIXES: frozenset[str] = frozenset({
