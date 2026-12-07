@@ -127,7 +127,7 @@ class TestApprovalGateKillSwitch:
             CAPABILITY_ID,
             CAPABILITY_VERSION,
         )
-        from hermes_cap.autonomy.developer import CapabilityStore
+        from hermes_cap.registry.store import CapabilityStore
 
         store = CapabilityStore(str(tmp_path / "caps.json"))
         cap = get_capability_definition()
