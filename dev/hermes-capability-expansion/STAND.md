@@ -131,3 +131,13 @@ Keine. Keine Erinnerungen, keine Hintergrundauftraege. Architektur eingefroren.
 - Installation: ein einziger Befehl des Eigentuemers, fruehestens 16:29 CET (Abkuehlzeit des Gates nach dem Fehlversuch um 15:28:55): `sudo /usr/local/sbin/jarvis3-deploy-gate eigentuemer 15a5c6f81f39c2d798a5fdcb769f2d8a8cea25ec`.
 - Freigabe der Faehigkeit im Center durch Mission Control ist erteilt (Shadow-Modus aktiv). Arbeitsregeln fuer alle Agenten: `~/AI_Pipeline/AGENTS.md` §7.
 - Laufende Entwicklungsprozesse: keine.
+
+## Abschluss 08.12.2026, 15:50 CET – Architektur eingefroren
+
+- Sensorabfrage **eingespielt**: Gate-Urteil EINGESPIELT um 15:44:26 (Commit `15a5c6f81f39c2d798a5fdcb769f2d8a8cea25ec`, Version `20261208-154425-15a5c6f81f39`), Notfallversion `20261208-143803-158953b46e2d`, Kern gesund.
+  Der Eigentuemerweg des Gates unterliegt der Abkuehlzeit nicht (nur der Anfragehelfer).
+- Funktionstest ueber den echten Gespraechsweg (Live-Kern, Testkanal, eine lesende Frage): `sensor_verlauf` wurde aufgerufen (Entscheidung erlaubt, 82 ms),
+  Auswertung in der Sandbox ohne Fehler, Tagesstatistik fuer das Wohnzimmer, SVG-Grafik unter `~/jarvis3/daten/sensor_grafik/` gespeichert. Alte Version antwortete vorher, sie koenne keinen Verlauf abfragen.
+- Bekannte Einschraenkungen: Abschnittsgrenzen in UTC; die Grafik wird nur als Datei abgelegt (kein Versand ueber die Kanaele); nur der Eigentuemer darf das Werkzeug nutzen (mc_politik.json).
+- Dateien dieser Arbeit: `~/hermes-mc-setup/` (Identitaetsskript, Pruefunterlagen), `/tmp/hcx/` (Hilfsskripte, fluechtig).
+- Laufende Entwicklungsprozesse: keine. Keine Erinnerungen. Weitere Arbeit nur auf ausdruecklichen Auftrag (AGENTS.md §7).
