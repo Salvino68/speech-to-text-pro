@@ -174,5 +174,9 @@ def evaluate(run):
         "precision": round(precision, 3), "recall": round(recall, 3),
         "zusammenfassung": "Precision %.3f · Recall %.3f · %d richtig, %d falsch positiv, %d uebersehen"
                            % (precision, recall, tp, fp, truth_total - tp),
+        # Offengelegt, damit Pruefer die Kriterien nachvollziehen koennen (die Daten selbst bleiben verborgen):
+        "toleranzen": "K4 und K5 gelten als erfuellt, wenn Betrag, Jahreskosten und Gesamtkosten hoechstens "
+                      "6 Prozent vom wahren Wert abweichen (eines der Abos hat eine Preiserhoehung um 5 Prozent; "
+                      "der typische Betrag ist deshalb nicht eindeutig). K1/K2: mindestens 0,90.",
         "szenarien": scen,
     }

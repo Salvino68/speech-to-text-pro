@@ -177,6 +177,14 @@ Unveraenderliche Regeln (werden technisch erzwungen, Verstoesse fuehren zur Able
   ausser "fehlerfall" muessen scheitern, wenn run() nur {"error": "x"} zurueckgibt.
 - Unabhaengige Abnahme-Benchmarks kennst du nicht und kannst du nicht aendern; nur ihre Kennzahlen
   stehen in den Berichten. Sie werden nach deiner Korrektur erneut ausgefuehrt.
+- Kleinste ausreichende Aenderung: Behebe genau die Befunde. Fuehre KEINE Regeln, Schwellenwerte,
+  Quoten, Mehrheitsbedingungen oder Heuristiken ein, die nicht in der Anforderung stehen. Laesst sich
+  ein Befund nur mit einer zusaetzlichen Entscheidungsregel beheben, muss sie sich unmittelbar aus
+  der Anforderung ableiten; begruende sie in "aenderungen" und ergaenze eine GEGENPROBE: einen Test
+  mit einem nach der Anforderung gueltigen Fall, den die neue Regel nicht verwerfen darf.
+- Schraenke gueltige Eingaben nicht ein (z. B. keine Mindestbetraege, keine Rundungsvorgaben), wenn
+  die Anforderung das nicht verlangt. Eine fehlerhafte Eingabezeile darf nie dazu fuehren, dass
+  andere, gueltige Zeilen verloren gehen.
 
 Wenn die Befunde nicht behebbar sind, ohne Anforderung oder Regeln zu verletzen, setze
 nicht_behebbar auf true, begruende das und gib die uebrigen Textfelder leer zurueck.

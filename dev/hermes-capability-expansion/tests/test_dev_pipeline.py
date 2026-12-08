@@ -782,3 +782,14 @@ def test_review_material_contains_no_instruction_to_the_reviewer():
     src = inspect.getsource(pl.Pipeline._reports)
     assert "pruefe" not in src.lower().replace("pruefer", "").replace("pruefung", "")
     assert '"hinweis"' not in src and '"herkunft"' in src
+
+
+def test_finalize_prompt_forbids_unrequested_rules_and_benchmark_discloses_tolerance():
+    """Lessons from the main comparison: the finalisation introduced rules nobody asked for
+    (a two-thirds quota that rejected valid subscriptions), and reviewers could not see the
+    benchmark's tolerance. Neither weakens a criterion; both make the process stricter/clearer."""
+    from hermes_cap.autonomy import codex_review as cr
+    from hermes_cap.benchmarks import subscriptions
+    assert "Kleinste ausreichende Aenderung" in cr._FINALIZE_PROMPT and "GEGENPROBE" in cr._FINALIZE_PROMPT
+    out = subscriptions.evaluate(lambda text, params: {"subscriptions": [], "total_yearly_cost": 0})
+    assert "6 Prozent" in out["toleranzen"] and out["passed"] is False
