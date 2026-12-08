@@ -38,6 +38,10 @@ if [ -e "$K" ] || [ -L "$K" ]; then
   echo "  privater Schluessel existiert bereits und ist geschuetzt - bleibt unveraendert"
 else runuser -u "$U" -- sh -c "umask 077 && openssl genpkey -algorithm ed25519 -out '$K' && chmod 0400 '$K'"; fi
 if runuser -u andreas -- test -r "$K" 2>/dev/null; then echo "Der Schluessel ist fuer andreas lesbar - Abbruch." >&2; exit 1; fi
+# Typ pruefen, bevor irgendetwas installiert wird: der Schluessel muss ein Ed25519-Schluessel sein (SPKI-Kodierung 44 Byte).
+runuser -u "$U" -- openssl pkey -in "$K" -noout -text 2>/dev/null | head -1 | grep -q '^ED25519 Private-Key' \
+  || { echo "Der Schluessel ist kein Ed25519-Schluessel - Abbruch, nichts veraendert." >&2; exit 1; }
+[ "$(runuser -u "$U" -- openssl pkey -in "$K" -pubout -outform DER | wc -c)" = 44 ] || { echo "Oeffentlicher Schluessel hat unerwartete Kodierung - Abbruch." >&2; exit 1; }
 PUB=$(runuser -u "$U" -- openssl pkey -in "$K" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
 [ "${#PUB}" = 64 ] || { echo "Oeffentlicher Schluessel konnte nicht abgeleitet werden." >&2; exit 1; }
 T=$(mktemp /etc/hermes/.pub.XXXXXX); echo "$PUB" > "$T"; chmod 0644 "$T"; chown root:root "$T"; mv -f "$T" "$P"
@@ -133,8 +137,8 @@ def main(argv):
     if st != 200:
         abbruch('Auftrag nicht gefunden')
     cap, ver, mh = str(job.get('cap_id')), str(job.get('version')), str(job.get('manifest_hash'))
-    if (job.get('status') != 'awaiting_approval' or (job.get('approval') or {}).get('state') != 'wartet' or not job.get('verified')
-            or not (job.get('review') or {}).get('passed') or not re.fullmatch(r'[0-9a-f]{64}', mh)
+    if (job.get('status') != 'awaiting_approval' or (job.get('approval') or {}).get('state') != 'wartet' or job.get('verified') is not True
+            or (job.get('review') or {}).get('passed') is not True or not re.fullmatch(r'[0-9a-f]{64}', mh)
             or not re.fullmatch(r'[a-z][a-z0-9_]{1,30}\.[a-z][a-z0-9_]{1,50}', cap) or not re.fullmatch(r'0\.\d{1,4}\.0', ver)):
         abbruch('Der Auftrag liegt nicht freigabereif vor (Status, Pruefung oder Manifest unvollstaendig).')
     tr, bm = job.get('test_report') or {}, job.get('benchmark') or {}

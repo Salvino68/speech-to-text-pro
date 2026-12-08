@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +26,9 @@ from hermes_cap.registry.schema import CapabilityStatus  # noqa: E402
 from hermes_cap.registry.store import CapabilityStore  # noqa: E402
 
 
+ERLAUBT = {"capability.py", "tests.py", "spec.json", "report.json", "README.md"}   # nur diese Artefakte, nur echte Dateien
+
+
 def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
     quelle, ziel = Path(quelle).resolve(), Path(ziel).resolve()
     if not auftrag.isalnum():
@@ -33,13 +37,16 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
     job = json.loads(jfile.read_text(encoding="utf-8"))
     if job.get("status") != "awaiting_approval" or (job.get("approval") or {}).get("state") != "wartet":
         raise SystemExit("Der Auftrag liegt nicht zur Freigabe vor (Status: %s)" % job.get("status"))
-    if not job.get("verified") or not (job.get("review") or {}).get("passed"):
+    if job.get("verified") is not True or (job.get("review") or {}).get("passed") is not True:
         raise SystemExit("Der Auftrag ist nicht verifiziert oder die unabhaengige Pruefung ist nicht bestanden")
     cap_id, version = job["cap_id"], job["version"]
     qdir = quelle / "capabilities" / cap_id / version
     zdir = ziel / "capabilities" / cap_id / version
     if _sha256((qdir / "capability.py").read_text(encoding="utf-8")) != job["code_sha256"]:
         raise SystemExit("Integritaetsfehler: Code weicht von der geprueften Pruefsumme ab")
+    dateien = list(qdir.iterdir())
+    if any(f.is_symlink() or not f.is_file() or f.name not in ERLAUBT for f in dateien):
+        raise SystemExit("Das Artefaktverzeichnis enthaelt unerwartete Eintraege (nur %s als echte Dateien erlaubt)" % ", ".join(sorted(ERLAUBT)))
     if zdir.exists() or (ziel / "jobs" / f"{auftrag}.json").exists():
         raise SystemExit("Im Ziel gibt es diese Faehigkeit oder diesen Auftrag bereits - nichts geaendert")
     if any(json.loads(f.read_text(encoding="utf-8")).get("status") in ("queued", "running")
@@ -60,10 +67,12 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
     alt = {f: (f.read_bytes() if f.exists() else None) for f in (reg, audit_datei)}
     chk = audit_datei.with_name(audit_datei.name + ".checkpoint")
     alt[chk] = chk.read_bytes() if chk.exists() else None
-    tmpdir, jobdatei = zdir.parent / (".uebernahme-" + auftrag), ziel / "jobs" / f"{auftrag}.json"
+    jobdatei, tmpdir, umbenannt = ziel / "jobs" / f"{auftrag}.json", None, False
     try:
         zdir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(qdir, tmpdir)
+        tmpdir = Path(tempfile.mkdtemp(prefix=".uebernahme-", dir=zdir.parent))      # exklusiv angelegt: gehoert nur diesem Lauf
+        for f in dateien:
+            shutil.copyfile(f, tmpdir / f.name, follow_symlinks=False)
         if _sha256((tmpdir / "capability.py").read_text(encoding="utf-8")) != job["code_sha256"]:
             raise SystemExit("Integritaetsfehler: der kopierte Code weicht von der geprueften Pruefsumme ab - nichts uebernommen")
         store = CapabilityStore(str(reg), allow_activation=False)
@@ -72,6 +81,7 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
         if ApprovalGate().manifest_hash(store.get(cap_id, version)) != job["manifest_hash"]:
             raise SystemExit("Manifest-Hash im Ziel weicht ab - nichts uebernommen")
         os.rename(tmpdir, zdir)
+        umbenannt = True
         job["artifacts"] = {"path": str(zdir), "git_commit": (job.get("artifacts") or {}).get("git_commit")}
         job["uebernommen_aus"] = {"verzeichnis": str(quelle), "zeit": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         tmp = jobdatei.with_suffix(".tmp")
@@ -81,9 +91,12 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
                                           {"job": auftrag, "code_sha256": job["code_sha256"],
                                            "manifest_hash": job["manifest_hash"], "quelle": str(quelle)})
     except BaseException:
-        shutil.rmtree(tmpdir, ignore_errors=True)
-        shutil.rmtree(zdir, ignore_errors=True)
+        if tmpdir is not None and not umbenannt:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        if umbenannt:
+            shutil.rmtree(zdir, ignore_errors=True)
         jobdatei.unlink(missing_ok=True)
+        jobdatei.with_suffix(".tmp").unlink(missing_ok=True)
         for f, inhalt in alt.items():
             if inhalt is None:
                 f.unlink(missing_ok=True)
