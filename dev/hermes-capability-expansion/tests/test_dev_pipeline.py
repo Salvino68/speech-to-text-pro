@@ -937,3 +937,32 @@ def test_bedrock_dev_adapter_never_leaks_the_key_and_uses_fixed_region(tmp_path,
     # fuer andere lesbare Schluesseldatei: Aufruf verweigert
     keyfile.chmod(0o644)
     assert "lesbar" in bc.BedrockErgoClient().status()["reason"]
+
+
+def test_ha_history_benchmark_accepts_reference_and_rejects_wrong_solutions():
+    """The hidden benchmark for the historical sensor evaluation: an independent reference solution
+    passes every criterion; an empty stub and a solution without meter-reset handling do not."""
+    import importlib.util
+    from hermes_cap.benchmarks import ha_history as b
+    spec = importlib.util.spec_from_file_location("ref_ha_history", ROOT / "tests" / "data" / "ref_ha_history.py")
+    ref = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ref)
+    good = b.evaluate(ref.run)
+    assert good["passed"] and good["precision"] == 1.0 and good["recall"] == 1.0, good["kriterien"]
+    assert "0,002" in good["toleranzen"]
+    assert not b.evaluate(lambda t, p: {})["passed"]
+
+    def no_reset(text, params):
+        out = ref.run(text, params)
+        for s in out.get("sensors", []):
+            if s["kind"] == "counter" and s["change"] is not None:
+                s["change"] = round(s["last"] - s["first"], 3)
+        return out
+    bad = b.evaluate(no_reset)
+    assert not bad["passed"] and not bad["kriterien"]["K3_zaehler_verbrauch_und_reset"]
+
+    def no_window(text, params):
+        return ref.run(text, {k: v for k, v in params.items() if k not in ("start", "end")})
+    assert not b.evaluate(no_window)["kriterien"]["K2_zeitfenster_halboffen"]
+    # the benchmark data is synthetic and the contract tells the developer nothing about it
+    assert "sensor.wohnzimmer" not in b.CONTRACT

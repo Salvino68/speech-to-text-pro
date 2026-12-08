@@ -84,6 +84,7 @@ BENCHMARKS = {
     "electricity": "hermes_cap/benchmarks/electricity.py",
     "calendar": "hermes_cap/benchmarks/calendar_slots.py",
     "subscriptions": "hermes_cap/benchmarks/subscriptions.py",
+    "ha_history": "hermes_cap/benchmarks/ha_history.py",
 }
 
 

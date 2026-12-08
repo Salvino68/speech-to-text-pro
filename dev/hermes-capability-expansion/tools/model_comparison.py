@@ -44,6 +44,9 @@ TASKS = {   # acceptance benchmark -> requirement in natural language (synthetic
     "calendar": "HERMES soll in meiner Terminliste Überschneidungen finden und freie Zeitfenster vorschlagen.",
     "subscriptions": "HERMES soll aus meinen Kontoumsätzen wiederkehrende Abos und Daueraufträge "
                      "erkennen und deren jährliche Kosten ausrechnen.",
+    "ha_history": "JARVIS soll historische Sensordaten aus Home Assistant universell auswerten können: "
+                  "Temperaturverläufe, Luftfeuchtigkeit und Energieverbrauch über frei wählbare Zeiträume, "
+                  "mit statistischer Auswertung und grafischer Darstellung des Verlaufs.",
 }
 BIG_MODEL_BYTES = 2 * 1024 ** 3      # anything larger counts as a "large model" on the main instance
 MIN_FREE_GB = 24                     # free memory required before a local comparison model is loaded
