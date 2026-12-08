@@ -12,6 +12,7 @@ Aenderung, wenn die Pruefsumme des Codes, der Manifest-Hash oder der Zustand nic
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -29,6 +30,31 @@ from hermes_cap.registry.store import CapabilityStore  # noqa: E402
 ERLAUBT = {"capability.py", "tests.py", "spec.json", "report.json", "README.md"}   # nur diese Artefakte, nur echte Dateien
 
 
+def _lies_artefakte(verzeichnis: Path) -> dict:
+    """Alle Artefakte EINMAL ohne Symlink-Verfolgung lesen (Verzeichnis und Dateien per O_NOFOLLOW, relativ zum
+    geoeffneten Verzeichnis). Alles Weitere arbeitet nur mit diesen Bytes - die Quelle wird danach nicht mehr gelesen."""
+    try:
+        dfd = os.open(verzeichnis, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        raise SystemExit("Artefaktverzeichnis fehlt oder ist ein Link")
+    inhalte = {}
+    try:
+        for name in os.listdir(dfd):
+            if name not in ERLAUBT:
+                raise SystemExit("Das Artefaktverzeichnis enthaelt unerwartete Eintraege (nur %s erlaubt)" % ", ".join(sorted(ERLAUBT)))
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+            except OSError:
+                raise SystemExit("Artefakt %s ist keine echte Datei (Link oder nicht lesbar)" % name)
+            with os.fdopen(fd, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise SystemExit("Artefakt %s ist keine regulaere Datei" % name)
+                inhalte[name] = f.read()
+    finally:
+        os.close(dfd)
+    return inhalte
+
+
 def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
     quelle, ziel = Path(quelle).resolve(), Path(ziel).resolve()
     if not auftrag.isalnum():
@@ -42,11 +68,9 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
     cap_id, version = job["cap_id"], job["version"]
     qdir = quelle / "capabilities" / cap_id / version
     zdir = ziel / "capabilities" / cap_id / version
-    if _sha256((qdir / "capability.py").read_text(encoding="utf-8")) != job["code_sha256"]:
+    inhalte = _lies_artefakte(qdir)
+    if "capability.py" not in inhalte or _sha256(inhalte["capability.py"].decode("utf-8")) != job["code_sha256"]:
         raise SystemExit("Integritaetsfehler: Code weicht von der geprueften Pruefsumme ab")
-    dateien = list(qdir.iterdir())
-    if any(f.is_symlink() or not f.is_file() or f.name not in ERLAUBT for f in dateien):
-        raise SystemExit("Das Artefaktverzeichnis enthaelt unerwartete Eintraege (nur %s als echte Dateien erlaubt)" % ", ".join(sorted(ERLAUBT)))
     if zdir.exists() or (ziel / "jobs" / f"{auftrag}.json").exists():
         raise SystemExit("Im Ziel gibt es diese Faehigkeit oder diesen Auftrag bereits - nichts geaendert")
     if any(json.loads(f.read_text(encoding="utf-8")).get("status") in ("queued", "running")
@@ -67,12 +91,13 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
     alt = {f: (f.read_bytes() if f.exists() else None) for f in (reg, audit_datei)}
     chk = audit_datei.with_name(audit_datei.name + ".checkpoint")
     alt[chk] = chk.read_bytes() if chk.exists() else None
-    jobdatei, tmpdir, umbenannt = ziel / "jobs" / f"{auftrag}.json", None, False
+    jobdatei, tmpdir, umbenannt, tmp = ziel / "jobs" / f"{auftrag}.json", None, False, None
     try:
         zdir.parent.mkdir(parents=True, exist_ok=True)
         tmpdir = Path(tempfile.mkdtemp(prefix=".uebernahme-", dir=zdir.parent))      # exklusiv angelegt: gehoert nur diesem Lauf
-        for f in dateien:
-            shutil.copyfile(f, tmpdir / f.name, follow_symlinks=False)
+        for name, daten in inhalte.items():            # geschrieben werden genau die gelesenen und geprueften Bytes
+            with open(tmpdir / name, "xb") as f:
+                f.write(daten)
         if _sha256((tmpdir / "capability.py").read_text(encoding="utf-8")) != job["code_sha256"]:
             raise SystemExit("Integritaetsfehler: der kopierte Code weicht von der geprueften Pruefsumme ab - nichts uebernommen")
         store = CapabilityStore(str(reg), allow_activation=False)
@@ -84,9 +109,11 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
         umbenannt = True
         job["artifacts"] = {"path": str(zdir), "git_commit": (job.get("artifacts") or {}).get("git_commit")}
         job["uebernommen_aus"] = {"verzeichnis": str(quelle), "zeit": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-        tmp = jobdatei.with_suffix(".tmp")
-        tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(prefix=".job-", suffix=".tmp", dir=jobdatei.parent)      # exklusiv und kollisionsfrei
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(job, ensure_ascii=False, indent=1))
         os.replace(tmp, jobdatei)
+        tmp = None
         AuditLog(str(audit_datei)).append("capability_imported", cap_id, version, "hermes", "ok",
                                           {"job": auftrag, "code_sha256": job["code_sha256"],
                                            "manifest_hash": job["manifest_hash"], "quelle": str(quelle)})
@@ -96,7 +123,8 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
         if umbenannt:
             shutil.rmtree(zdir, ignore_errors=True)
         jobdatei.unlink(missing_ok=True)
-        jobdatei.with_suffix(".tmp").unlink(missing_ok=True)
+        if tmp:                                           # nur die eigene Zwischendatei
+            Path(tmp).unlink(missing_ok=True)
         for f, inhalt in alt.items():
             if inhalt is None:
                 f.unlink(missing_ok=True)

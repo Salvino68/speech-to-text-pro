@@ -1013,3 +1013,34 @@ def test_import_failure_rolls_back_everything_and_can_be_repeated(tmp_path, monk
     monkeypatch.setattr(cu.AuditLog, "append", orig)
     cu.uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel" / "data")      # nach dem Rollback ist die Uebernahme wiederholbar
     assert Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer()).jobs.get(job["id"])["status"] == "awaiting_approval"
+
+
+@needs_bwrap
+def test_import_never_follows_links_and_never_touches_foreign_temp_files(tmp_path):
+    import os, sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    from capability_uebernehmen import uebernehmen
+    src = make(tmp_path / "quelle", HAPPY)
+    job = run(src)
+    qd = tmp_path / "quelle" / "data"
+    art = qd / "capabilities" / job["cap_id"] / job["version"]
+    Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer())
+    ziel = tmp_path / "ziel" / "data"
+    # (a) capability.py durch einen Link auf eine Datei mit gleichem Inhalt ersetzt -> abgelehnt, nichts geschrieben
+    kopie = tmp_path / "ausserhalb.py"; kopie.write_text((art / "capability.py").read_text())
+    orig = art / "capability.py"; gesichert = tmp_path / "gesichert.py"; orig.rename(gesichert); orig.symlink_to(kopie)
+    with pytest.raises(SystemExit):
+        uebernehmen(qd, job["id"], ziel)
+    assert not (ziel / "jobs" / f"{job['id']}.json").exists() and not (ziel / "capabilities" / job["cap_id"]).exists()
+    orig.unlink(); gesichert.rename(orig)
+    # (b) das Artefaktverzeichnis selbst ist ein Link -> abgelehnt
+    echt = tmp_path / "echt"; art.rename(echt); art.symlink_to(echt)
+    with pytest.raises(SystemExit):
+        uebernehmen(qd, job["id"], ziel)
+    art.unlink(); echt.rename(art)
+    # (c) eine fremde Datei jobs/<id>.tmp (Link auf eine Opferdatei) bleibt unberuehrt
+    opfer = tmp_path / "opfer.txt"; opfer.write_text("unveraendert")
+    (ziel / "jobs" / f"{job['id']}.tmp").symlink_to(opfer)
+    uebernehmen(qd, job["id"], ziel)
+    assert opfer.read_text() == "unveraendert" and (ziel / "jobs" / f"{job['id']}.tmp").is_symlink()
+    assert Pipeline(ziel, llm=FakeLLM({}), reviewer=FakeReviewer()).jobs.get(job["id"])["status"] == "awaiting_approval"
