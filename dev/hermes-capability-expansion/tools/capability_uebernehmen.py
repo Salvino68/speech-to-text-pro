@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""
+capability_uebernehmen.py <quelle_datenverzeichnis> <auftrag_id> <ziel_datenverzeichnis>
+
+Uebernimmt ein bereits entwickeltes und unabhaengig geprueftes Ergebnis (Auftrag im Zustand awaiting_approval)
+UNVERAENDERT in das Datenverzeichnis des Capability Centers - ohne neue Entwicklung und ohne Freigabe. Danach steht
+die Faehigkeit dort im Zustand PENDING_REVIEW; freigeben kann sie nur Mission Control per Signatur.
+
+Voraussetzung: Der Dienst des Zielverzeichnisses ist gestoppt (kein gleichzeitiger Schreiber). Abbruch ohne
+Aenderung, wenn die Pruefsumme des Codes, der Manifest-Hash oder der Zustand nicht stimmen.
+"""
+import json
+import os
+import shutil
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from hermes_cap.approval.gate import ApprovalGate  # noqa: E402
+from hermes_cap.audit.log import AuditLog  # noqa: E402
+from hermes_cap.autonomy.pipeline import _sha256  # noqa: E402
+from hermes_cap.registry.schema import CapabilityStatus  # noqa: E402
+from hermes_cap.registry.store import CapabilityStore  # noqa: E402
+
+
+def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
+    quelle, ziel = Path(quelle).resolve(), Path(ziel).resolve()
+    if not auftrag.isalnum():
+        raise SystemExit("Auftragskennung ungueltig")
+    jfile = quelle / "jobs" / f"{auftrag}.json"
+    job = json.loads(jfile.read_text(encoding="utf-8"))
+    if job.get("status") != "awaiting_approval" or (job.get("approval") or {}).get("state") != "wartet":
+        raise SystemExit("Der Auftrag liegt nicht zur Freigabe vor (Status: %s)" % job.get("status"))
+    if not job.get("verified") or not (job.get("review") or {}).get("passed"):
+        raise SystemExit("Der Auftrag ist nicht verifiziert oder die unabhaengige Pruefung ist nicht bestanden")
+    cap_id, version = job["cap_id"], job["version"]
+    qdir = quelle / "capabilities" / cap_id / version
+    zdir = ziel / "capabilities" / cap_id / version
+    if _sha256((qdir / "capability.py").read_text(encoding="utf-8")) != job["code_sha256"]:
+        raise SystemExit("Integritaetsfehler: Code weicht von der geprueften Pruefsumme ab")
+    if zdir.exists() or (ziel / "jobs" / f"{auftrag}.json").exists():
+        raise SystemExit("Im Ziel gibt es diese Faehigkeit oder diesen Auftrag bereits - nichts geaendert")
+    if any(json.loads(f.read_text(encoding="utf-8")).get("status") in ("queued", "running")
+           for f in (ziel / "jobs").glob("*.json")):
+        raise SystemExit("Im Ziel laufen noch Auftraege - nichts geaendert")
+
+    cap = CapabilityStore(str(quelle / "registry.json"), allow_activation=False).get(cap_id, version)
+    if cap.status != CapabilityStatus.PENDING_REVIEW:
+        raise SystemExit("Quelle: Faehigkeit ist nicht PENDING_REVIEW")
+    if ApprovalGate().manifest_hash(cap) != job["manifest_hash"]:
+        raise SystemExit("Manifest-Hash der Quelle stimmt nicht mit dem Auftrag ueberein")
+    cap.status, cap.approval = CapabilityStatus.DRAFT, None
+
+    # Ab hier wird geschrieben: erst Artefakte, dann Registry (gleiche Uebergaenge wie in der Pipeline), dann Auftrag.
+    zdir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(qdir, zdir)
+    store = CapabilityStore(str(ziel / "registry.json"), allow_activation=False)
+    store.add(cap)
+    store.update_status(cap_id, version, CapabilityStatus.PENDING_REVIEW, actor="hermes")
+    if ApprovalGate().manifest_hash(store.get(cap_id, version)) != job["manifest_hash"]:
+        raise SystemExit("Manifest-Hash im Ziel weicht ab - bitte pruefen (Registry-Eintrag wurde bereits angelegt)")
+    job["artifacts"] = {"path": str(zdir), "git_commit": (job.get("artifacts") or {}).get("git_commit")}
+    job["uebernommen_aus"] = {"verzeichnis": str(quelle), "zeit": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    tmp = ziel / "jobs" / f"{auftrag}.tmp"
+    tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, ziel / "jobs" / f"{auftrag}.json")
+    audit = AuditLog(str(ziel / "audit.jsonl"))
+    audit.append("capability_imported", cap_id, version, "hermes", "ok",
+                 {"job": auftrag, "code_sha256": job["code_sha256"], "manifest_hash": job["manifest_hash"],
+                  "quelle": str(quelle)})
+    return {"cap_id": cap_id, "version": version, "job": auftrag, "manifest_hash": job["manifest_hash"],
+            "code_sha256": job["code_sha256"]}
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    print(json.dumps(uebernehmen(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])), indent=1))

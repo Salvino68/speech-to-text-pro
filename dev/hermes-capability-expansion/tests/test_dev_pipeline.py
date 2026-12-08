@@ -969,3 +969,27 @@ def test_ha_history_benchmark_accepts_reference_and_rejects_wrong_solutions():
     assert not b.evaluate(no_window)["kriterien"]["K2_zeitfenster_halboffen"]
     # the benchmark data is synthetic and the contract tells the developer nothing about it
     assert "sensor.wohnzimmer" not in b.CONTRACT
+
+
+@needs_bwrap
+def test_import_of_a_verified_result_keeps_code_manifest_and_state(tmp_path, monkeypatch):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    from capability_uebernehmen import uebernehmen
+    src = make(tmp_path / "quelle", HAPPY)
+    job = run(src)
+    assert job["status"] == "awaiting_approval"
+    ziel = Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer())
+    info = uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel" / "data")
+    ziel2 = Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer())
+    j2 = ziel2.jobs.get(job["id"])
+    cap = ziel2.store.get(job["cap_id"], job["version"])
+    assert j2["status"] == "awaiting_approval" and cap.status == CapabilityStatus.PENDING_REVIEW and cap.approval is None
+    assert ziel2.gate.manifest_hash(cap) == job["manifest_hash"] == info["manifest_hash"]
+    assert ziel2._stored_code(j2)[0] == job["code"]                       # Freigabe-Pruefung liest den uebernommenen Code
+    assert ziel2.audit.verify_chain()[0]
+    with pytest.raises(SystemExit):                                       # zweite Uebernahme: nichts wird ueberschrieben
+        uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel" / "data")
+    (tmp_path / "quelle" / "data" / "capabilities" / job["cap_id"] / job["version"] / "capability.py").write_text("x = 1\n")
+    with pytest.raises(SystemExit):                                       # veraenderter Code: Integritaetsfehler
+        uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel2" / "data")

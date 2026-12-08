@@ -1,0 +1,182 @@
+#!/bin/bash
+# Einmalige administrative Einrichtung der Freigabe von Mission Control (als root ausfuehren).
+#
+# Ergebnis:
+#   * Systembenutzer hermes-mc (keine Anmeldung, keine Shell) mit dem PRIVATEN Ed25519-Schluessel
+#     (/var/lib/hermes-mc, Verzeichnis 0700, Datei 0400). Nur dieser Benutzer kann ihn lesen.
+#   * OEFFENTLICHER Schluessel root-eigen unter /etc/hermes/mc_public_key.hex (das Capability Center prueft damit).
+#   * Freigabehelfer /usr/local/sbin/hermes-mc-freigabe (root-eigen, nicht aenderbar durch Entwicklungsagenten).
+#   * Eine sudo-Regel: der Eigentuemer (andreas) darf NUR diesen Helfer als hermes-mc starten, MIT Passwort
+#     (PASSWD) und nur mit einer Auftragskennung. Ohne diese Eingabe wird nie signiert.
+# Der Helfer signiert nur, wenn der Eigentuemer an einem Terminal die Pruefsummen-Kennung des konkreten
+# Freigabeantrags eintippt. Es gibt keinen Dienst, keinen Hintergrundprozess und keinen automatischen Ausloeser.
+# Nicht Teil dieses Skripts: Aenderungen am Capability Center, am Deployment-Gate oder an JARVIS.
+# Rueckbau: "... rueckbau" (entfernt Schluessel, Helfer, Regel und Benutzer; erteilte Freigaben werden unpruefbar).
+set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "Bitte als root ausfuehren." >&2; exit 1; }
+U=hermes-mc; D=/var/lib/hermes-mc; K=$D/mc_ed25519.pem; P=/etc/hermes/mc_public_key.hex
+H=/usr/local/sbin/hermes-mc-freigabe; R=/etc/sudoers.d/hermes-mc-freigabe
+if [ "${1:-}" = rueckbau ]; then
+  echo "Der Rueckbau entfernt den privaten Schluessel unwiderruflich; bereits erteilte Freigaben werden unpruefbar."
+  read -r -p "Zur Bestaetigung RUECKBAU eingeben: " a; [ "$a" = RUECKBAU ] || exit 1
+  rm -f "$R" "$H" "$P" "$K"; visudo -c >/dev/null; rmdir "$D" 2>/dev/null || true; userdel "$U" 2>/dev/null || true
+  echo "Rueckbau abgeschlossen."; exit 0
+fi
+for w in openssl python3 visudo runuser useradd install od tail; do command -v "$w" >/dev/null || { echo "Programm fehlt: $w" >&2; exit 1; }; done
+python3 -I -c "import re,subprocess,sys; v=re.search(r'(\d+)\.(\d+)\.(\d+)', subprocess.run(['sudo','-V'],capture_output=True,text=True).stdout); sys.exit(0 if v and tuple(map(int,v.groups()))>=(1,9,10) else 1)" \
+  || { echo "sudo ist aelter als 1.9.10 oder nicht das klassische sudo (Muster in sudoers-Argumenten noetig)." >&2; exit 1; }
+id "$U" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$D" --shell /usr/sbin/nologin "$U"
+[ -z "$(id -nG "$U" | tr ' ' '\n' | grep -v "^$U\$" || true)" ] || { echo "$U hat unerwartete Gruppen." >&2; exit 1; }
+install -d -o "$U" -g "$U" -m 0700 "$D"
+install -d -o root -g root -m 0755 /etc/hermes
+echo "== 1/4 Schluessel"
+if [ -e "$K" ]; then echo "  privater Schluessel existiert bereits - bleibt unveraendert"
+else runuser -u "$U" -- sh -c "umask 077 && openssl genpkey -algorithm ed25519 -out '$K' && chmod 0400 '$K'"; fi
+PUB=$(runuser -u "$U" -- openssl pkey -in "$K" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+[ "${#PUB}" = 64 ] || { echo "Oeffentlicher Schluessel konnte nicht abgeleitet werden." >&2; exit 1; }
+T=$(mktemp /etc/hermes/.pub.XXXXXX); echo "$PUB" > "$T"; chmod 0644 "$T"; chown root:root "$T"; mv -f "$T" "$P"
+echo "== 2/4 Freigabehelfer"
+T=$(mktemp /usr/local/sbin/.hermes-mc.XXXXXX)
+cat > "$T" <<'HELFER'
+#!/usr/bin/python3 -I
+"""Freigabehelfer von Mission Control. Aufruf: sudo -u hermes-mc /usr/local/sbin/hermes-mc-freigabe <Auftragskennung>
+Signiert genau EINEN konkreten Freigabeantrag des Capability Centers, und nur nach ausdruecklicher Bestaetigung des
+Eigentuemers an einem Terminal. Der private Schluessel verlaesst diesen Prozess nie."""
+import base64, json, os, re, subprocess, sys, tempfile, urllib.request, urllib.error
+from datetime import datetime, timezone
+
+CENTER = 'http://100.108.47.99:9090'
+KEY, PUB, LOG = '/var/lib/hermes-mc/mc_ed25519.pem', '/etc/hermes/mc_public_key.hex', '/var/lib/hermes-mc/freigaben.log'
+EIGENTUEMER = 'andreas'
+SPKI = bytes.fromhex('302a300506032b6570032100')
+
+
+def abbruch(text, code=1):
+    print('ABBRUCH: ' + text, file=sys.stderr)
+    sys.exit(code)
+
+
+def sauber(wert, n=200):
+    return re.sub(r'[^ -~äöüÄÖÜß°]', '?', str(wert))[:n]      # nichts aus dem Antrag darf Terminalsteuerzeichen enthalten
+
+
+def openssl(*args, eingabe=None):
+    p = subprocess.run(['/usr/bin/openssl', *args], input=eingabe, capture_output=True)
+    if p.returncode != 0:
+        abbruch('openssl fehlgeschlagen')
+    return p.stdout
+
+
+def oeffentlich():
+    return openssl('pkey', '-in', KEY, '-pubout', '-outform', 'DER')[-32:]
+
+
+def signieren(nachricht):
+    with tempfile.TemporaryDirectory() as d:
+        m, s = os.path.join(d, 'm'), os.path.join(d, 's')
+        open(m, 'wb').write(nachricht)
+        openssl('pkeyutl', '-sign', '-inkey', KEY, '-rawin', '-in', m, '-out', s)
+        sig = open(s, 'rb').read()
+    if len(sig) != 64:
+        abbruch('unerwartete Signaturlaenge')
+    return sig.hex()
+
+
+def pruefen(nachricht, sighex, pub):
+    pem = b'-----BEGIN PUBLIC KEY-----\n' + base64.encodebytes(SPKI + pub) + b'-----END PUBLIC KEY-----\n'
+    with tempfile.TemporaryDirectory() as d:
+        for n, v in (('m', nachricht), ('s', bytes.fromhex(sighex)), ('p', pem)):
+            open(os.path.join(d, n), 'wb').write(v)
+        return subprocess.run(['/usr/bin/openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', os.path.join(d, 'p'), '-rawin',
+                               '-in', os.path.join(d, 'm'), '-sigfile', os.path.join(d, 's')], capture_output=True).returncode == 0
+
+
+def anfrage(pfad, daten=None):
+    req = urllib.request.Request(CENTER + pfad, data=None if daten is None else json.dumps(daten).encode(),
+                                 headers={'Content-Type': 'application/json'}, method='GET' if daten is None else 'POST')
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=15) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {}
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        abbruch('Capability Center nicht erreichbar (%s)' % type(e).__name__)
+
+
+def main(argv):
+    pub = oeffentlich()
+    if open(PUB).read().strip() != pub.hex():
+        abbruch('oeffentlicher Schluessel in /etc/hermes passt nicht zum privaten Schluessel')
+    if argv == ['--selbsttest']:
+        sig = signieren(b'selbsttest')
+        if not pruefen(b'selbsttest', sig, pub) or pruefen(b'anderes', sig, pub):
+            abbruch('Selbsttest der Signatur fehlgeschlagen')
+        print('Selbsttest bestanden (Signatur mit dem privaten, Pruefung mit dem oeffentlichen Schluessel).')
+        return
+    if len(argv) != 1 or not re.fullmatch(r'[0-9a-f]{8}', argv[0]):
+        abbruch('Aufruf: hermes-mc-freigabe <Auftragskennung aus 8 Hex-Zeichen>', 2)
+    if os.environ.get('SUDO_USER') != EIGENTUEMER or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        abbruch('Freigaben nur durch den Eigentuemer an einem Terminal (sudo mit Passwort).', 2)
+    st, status = anfrage('/api/status')
+    if st != 200 or status.get('killswitch_active') or not status.get('mc_public_key_configured'):
+        abbruch('Center nicht bereit (Kill Switch aktiv oder oeffentlicher Schluessel nicht konfiguriert).')
+    st, job = anfrage('/api/jobs/' + argv[0])
+    if st != 200:
+        abbruch('Auftrag nicht gefunden')
+    cap, ver, mh = str(job.get('cap_id')), str(job.get('version')), str(job.get('manifest_hash'))
+    if (job.get('status') != 'awaiting_approval' or (job.get('approval') or {}).get('state') != 'wartet' or not job.get('verified')
+            or not (job.get('review') or {}).get('passed') or not re.fullmatch(r'[0-9a-f]{64}', mh)
+            or not re.fullmatch(r'[a-z][a-z0-9_]{1,30}\.[a-z][a-z0-9_]{1,50}', cap) or not re.fullmatch(r'0\.\d{1,4}\.0', ver)):
+        abbruch('Der Auftrag liegt nicht freigabereif vor (Status, Pruefung oder Manifest unvollstaendig).')
+    tr, bm = job.get('test_report') or {}, job.get('benchmark') or {}
+    print('\n=== Freigabe durch Mission Control ===')
+    print('Faehigkeit : %s %s' % (sauber(cap), sauber(ver)))
+    print('Auftrag    : %s' % sauber(job.get('description'), 240))
+    print('Entwickelt : %s (%s)' % (sauber((job.get('model') or {}).get('name')), sauber(job.get('origin'))))
+    print('Tests      : %s von %s bestanden | Benchmark: %s' % (sauber(tr.get('passed')), sauber(len(tr.get('tests') or [])),
+          ('Precision %s, Recall %s' % (sauber(bm.get('precision')), sauber(bm.get('recall')))) if bm else 'keiner'))
+    print('Pruefung   : unabhaengige Pruefung bestanden')
+    print('Rechte     : %s' % sauber(json.dumps((job.get('manifest') or {}).get('permissions'), ensure_ascii=True), 240))
+    print('Code-SHA   : %s' % sauber(job.get('code_sha256'), 64))
+    print('Manifest   : %s' % mh)
+    print('Shadow-Modus: %s (eine Freigabe aktiviert nichts; die Installation braucht weiterhin Ihre Zustimmung)\n'
+          % ('aktiv' if status.get('shadow_mode') else 'AUS'))
+    print('Zur Freigabe die ersten 12 Zeichen des Manifest-Hashs eintippen (alles andere bricht ab): ', end='', flush=True)
+    try:
+        eingabe = open('/dev/tty').readline().strip()
+    except OSError:
+        abbruch('kein Terminal')
+    if eingabe != mh[:12]:
+        abbruch('Eingabe stimmt nicht - nichts signiert.', 3)
+    zeit = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    token = signieren(('%s|%s|%s|%s' % (cap, ver, zeit, mh)).encode('utf-8'))
+    code, antwort = anfrage('/api/jobs/%s/approve' % argv[0], {'token': token, 'approved_at': zeit,
+                                                                'notes': 'Freigabe durch Mission Control (Eigentuemer) mit hermes-mc-freigabe'})
+    with open(LOG, 'a') as f:
+        f.write(json.dumps({'zeit': zeit, 'auftrag': argv[0], 'faehigkeit': cap, 'version': ver, 'manifest': mh,
+                            'http': code, 'ok': bool(antwort.get('ok'))}) + '\n')
+    print('Ergebnis (HTTP %d): %s' % (code, sauber(json.dumps(antwort, ensure_ascii=True), 300)))
+    sys.exit(0 if code == 200 and antwort.get('ok') else 1)
+
+
+main(sys.argv[1:])
+HELFER
+chmod 0755 "$T"; chown root:root "$T"; python3 -I -m py_compile "$T" 2>/dev/null || { rm -f "$T"; echo "Helfer enthaelt Syntaxfehler" >&2; exit 1; }
+mv -f "$T" "$H"; rm -rf /usr/local/sbin/__pycache__ 2>/dev/null || true
+echo "== 3/4 sudo-Regel (mit Passwort, nur Auftragskennung)"
+A=$(mktemp); cat > "$A" <<'REGEL'
+Defaults!/usr/local/sbin/hermes-mc-freigabe env_reset, !setenv
+andreas ALL=(hermes-mc) PASSWD: /usr/local/sbin/hermes-mc-freigabe ^[0-9a-f]{8}$, /usr/local/sbin/hermes-mc-freigabe --selbsttest
+REGEL
+visudo -cf "$A" >/dev/null || { rm -f "$A"; echo "sudo-Regel besteht die Pruefung von visudo nicht" >&2; exit 1; }
+install -o root -g root -m 0440 "$A" "$R"; rm -f "$A"
+visudo -c >/dev/null || { rm -f "$R"; echo "sudoers insgesamt fehlerhaft - Regel wieder entfernt" >&2; exit 1; }
+echo "== 4/4 Selbsttest als $U"
+runuser -u "$U" -- "$H" --selbsttest
+ls -ld "$D" "$K" "$P" "$H" "$R"
+echo "Eingerichtet. Oeffentlicher Schluessel (darf bekannt sein): $PUB"
+echo "Freigabe kuenftig: sudo -u hermes-mc $H <Auftragskennung>   (Passwortabfrage, Anzeige des Antrags, Bestaetigung)"
+echo "Das Capability Center liest den oeffentlichen Schluessel aus $P (Konfiguration: separater Schritt, kein Teil dieses Skripts)."
