@@ -122,3 +122,12 @@ Keine. Keine Erinnerungen, keine Hintergrundauftraege. Architektur eingefroren.
   Nicht korrigiert (Runde verbraucht); Korrektur: Kopie mit `read_bytes().decode()` pruefen.
 - Einrichtungsskript der Freigabe-Identitaet unveraendert (SHA-256 `865ac4cf8d29eb68c3709bb862c4746172cf608db002f78c95d48702c6191696`).
 - Laufende Entwicklungsprozesse: keine.
+
+## Nachtrag 08.12.2026, 15:45 CET (Installation der Sensorabfrage vorbereitet)
+
+- Erster Installationsversuch (Gate, Commit `18518eed`) wurde sauber zurueckgerollt: das Gate spielt nur seine feste Dateiliste (`DATEIEN`, 14 Dateien) ein; die neue Datei `sensor_verlauf.py` fehlte, der Kern stuerzte beim Import ab. Produktiv unberuehrt.
+- Behoben ohne Aenderung am Gate: `sensor_verlauf` und die gepruefte Faehigkeit (SHA-256 `a7783dd1...`) sind in `werkzeuge.py` eingebettet. Kandidat: JARVIS-Commit `15a5c6f81f39c2d798a5fdcb769f2d8a8cea25ec`.
+- Isolierte Abnahme (exakt die 14 Dateien, eigener Kern auf Port 18777, synthetische Daten): bestanden; Gegenprobe mit dem gescheiterten Commit scheitert wie erwartet. Unabhaengige Pruefung der Einbettung: bestanden (ein niedriger Hinweis: Sentinel fuer `sys.modules`-Wert `None`, nicht noetig, weil der Eintrag nur hier angelegt wird).
+- Installation: ein einziger Befehl des Eigentuemers, fruehestens 16:29 CET (Abkuehlzeit des Gates nach dem Fehlversuch um 15:28:55): `sudo /usr/local/sbin/jarvis3-deploy-gate eigentuemer 15a5c6f81f39c2d798a5fdcb769f2d8a8cea25ec`.
+- Freigabe der Faehigkeit im Center durch Mission Control ist erteilt (Shadow-Modus aktiv). Arbeitsregeln fuer alle Agenten: `~/AI_Pipeline/AGENTS.md` §7.
+- Laufende Entwicklungsprozesse: keine.
