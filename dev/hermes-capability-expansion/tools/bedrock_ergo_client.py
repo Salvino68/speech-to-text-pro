@@ -91,7 +91,9 @@ class BedrockErgoClient(LLMClient):
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last = _clean(f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}", key)
             time.sleep(5 * (attempt + 1))    # Nutzungslimit oder Stoerung: kurz warten, erneut versuchen
-        raise LLMUnavailable(last)
+        # Einordnung des Adapters: antwortet Bedrock auch nach allen Wiederholungen mit 429 (Drosselung bzw.
+        # Kontingent), gilt das Kontingent fuer diesen Auftragsschritt als ausgeschoepft.
+        raise LLMUnavailable(last, kontingent=last.startswith("HTTP 429"))
 
     def _resolve(self) -> str:
         if self._model_id:

@@ -22,12 +22,20 @@ from model_comparison import make_client  # noqa: E402
 
 def main():
     quelle = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    out = Path(sys.argv[2])
+    out = Path(sys.argv[2]).resolve()
+    quelle_pfad = Path(sys.argv[1]).resolve()
+    # Isolation wird geprueft, nicht nur zugesagt: neues, leeres Verzeichnis ausserhalb des Datenbestands der Quelle.
+    if out.exists() and any(out.iterdir()):
+        sys.exit("Ausgabeverzeichnis ist nicht leer - Korrekturauftraege laufen nur in einer neuen Arbeitsumgebung.")
+    quell_daten = quelle_pfad.parent.parent          # .../<datenverzeichnis>/jobs/<auftrag>.json
+    if out == quell_daten or quell_daten in out.parents or out in quelle_pfad.parents:
+        sys.exit("Ausgabeverzeichnis liegt im Datenbestand der Quelle - verweigert.")
     review = quelle.get("review") or {}
     p = Pipeline(out, llm=make_client(sys.argv[3]), source_root=ROOT)
     job = p.new_correction_job({
         "job": quelle["id"], "requirement": quelle.get("requirement_full") or quelle["description"],
         "spec": quelle["spec"], "code": quelle["code"], "tests": quelle["tests_source"],
+        "acceptance": quelle.get("acceptance"),
         "verdict": review.get("verdict") or {}})
     started = time.monotonic()
     p.run(job["id"])

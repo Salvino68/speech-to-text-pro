@@ -12,28 +12,18 @@ Control), nicht dieser Code und nicht das Modell.
 """
 from __future__ import annotations
 
-import re
 import threading
 import time
 
 from hermes_cap.llm.client import LLMClient, LLMUnavailable
 
-# Eindeutige Kennzeichen eines ausgeschoepften Kontingents: der HTTP-Status 429 am Anfang der Meldung des
-# Adapters oder eine der festen Wendungen. Ein blosses Vorkommen von "quota" o. ae. genuegt NICHT
-# (z. B. "invalid quota parameter" ist ein Anfragefehler und darf keinen Modellwechsel ausloesen).
-_KONTINGENT = re.compile(
-    r"^(HTTP 429\b|Nutzungslimit erreicht|Kontingent ausgeschoepft)"
-    r"|\b(usage limit reached|quota exceeded|rate limit exceeded|too many requests|weekly limit reached)\b", re.I)
 SPERRFRIST_S = 1800        # so lange gilt ein Modell nach einer Kontingentmeldung als erschoepft
 MAX_WECHSEL = 6            # Obergrenze je Client - Schutz vor unkontrolliertem Pendeln
 
 
 def kontingent_erschoepft(error) -> bool:
-    """Adapter koennen die Ausnahme ausdruecklich kennzeichnen (Attribut kontingent); sonst gilt das Muster."""
-    flag = getattr(error, "kontingent", None)
-    if isinstance(flag, bool):
-        return flag
-    return bool(_KONTINGENT.search(str(error or "").strip()))
+    """Nur die ausdrueckliche Einordnung des Adapters zaehlt (LLMUnavailable.kontingent) - kein Textvergleich."""
+    return getattr(error, "kontingent", False) is True
 
 
 class FallbackClient(LLMClient):
@@ -46,6 +36,11 @@ class FallbackClient(LLMClient):
         self._gesperrt_bis = {}            # name -> monotone Zeit
         self._lock = threading.Lock()
         self.wechsel = []                  # [{"von", "nach", "grund", "zweck"}]
+        self._lokal = threading.local()
+
+    def letzte_versuche(self) -> int:
+        """Zahl der tatsaechlichen Modellversuche der letzten Anfrage dieses Threads (fuer die Aufrufgrenze)."""
+        return getattr(self._lokal, "versuche", 1)
 
     def _verfuegbar(self) -> list:
         now = self._clock()
@@ -84,6 +79,7 @@ class FallbackClient(LLMClient):
                 raise LLMUnavailable("Kontingent aller qualifizierten Modelle ausgeschoepft"
                                      + (f" - zuletzt: {grund}" if grund else ""))
             versucht.add(name)
+            self._lokal.versuche = len(versucht)
             try:
                 return client.chat(system, user, purpose=purpose, **kw)
             except LLMUnavailable as exc:

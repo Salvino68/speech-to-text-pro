@@ -28,6 +28,7 @@ approves or activates anything itself.
 """
 
 import ast
+import fcntl
 import hashlib
 import json
 import os
@@ -464,6 +465,13 @@ class Pipeline:
         if not enabled:
             raise Blocked(f"Kill Switch aktiv: {reason}")
 
+    def _versuche_buchen(self, job: dict) -> None:
+        """Ersatzmodell-Versuche derselben Anfrage zaehlen ebenfalls gegen MAX_MODEL_CALLS."""
+        extra = max(0, int(getattr(self.llm, "letzte_versuche", lambda: 1)()) - 1)
+        if extra:
+            with self._job_lock:
+                job["model"]["anfragen"] = job["model"].get("anfragen", 0) + extra
+
     def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
         self._check_killswitch()
         with self._job_lock:       # Anfrage wird VOR dem Aufruf reserviert und zaehlt auch, wenn sie scheitert
@@ -475,8 +483,10 @@ class Pipeline:
         try:
             res = self.llm.chat(system, user, purpose=purpose, **kw)
         except LLMUnavailable as exc:
+            self._versuche_buchen(job)
             self._zeit(job, "modell_wartezeit_s", time.monotonic() - started)
             raise ModelUnavailable(f"KI-Modell nicht verfuegbar: {exc}") from exc
+        self._versuche_buchen(job)
         wall = time.monotonic() - started
         # Rechenzeit meldet das Modell selbst; der Rest der Wanduhrzeit ist Warten (Einreihen, Vorrang fuer JARVIS, Laden).
         self._zeit(job, "modell_rechenzeit_s", min(wall, res.duration_s or 0))
@@ -547,12 +557,29 @@ class Pipeline:
         with self._job_lock:               # jeder Auftrag wird genau einmal ausgefuehrt
             if job is None or job["status"] != "queued" or job_id in self._gestartet:
                 return job
-            try:                           # exklusive Uebernahme im gemeinsamen Auftragsspeicher: gilt auch
-                os.close(os.open(self.jobs.dir / f"{job_id}.uebernommen",   # fuer andere Instanzen und Prozesse
-                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            except FileExistsError:
+            # Exklusive Uebernahme ueber Instanzen und Prozesse hinweg mit einer Dateisperre des Betriebssystems
+            # (flock): Sie wird fuer die ganze Laufzeit gehalten und vom Kern freigegeben, sobald der Prozess
+            # endet - auch nach einem Absturz bleibt also keine verwaiste Sperre zurueck.
+            sperre = os.open(self.jobs.dir / f"{job_id}.sperre", os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(sperre, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(sperre)
+                return job
+            try:                           # Stand im gemeinsamen Speicher: nur ein wartender Auftrag wird begonnen.
+                auf_platte = json.loads((self.jobs.dir / f"{job_id}.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                auf_platte = job
+            if auf_platte.get("status") != "queued":   # anderswo begonnen/beendet (auch: nach Absturz "running")
+                os.close(sperre)                       # -> keine stille Wiederholung; Wiederaufnahme nur als neuer Auftrag
                 return job
             self._gestartet.add(job_id)
+        try:
+            return self._run_uebernommen(job)
+        finally:
+            os.close(sperre)
+
+    def _run_uebernommen(self, job: dict) -> dict:
         waited = time.monotonic()
         with self._slots:
             self._zeit(job, "warteschlange_s", time.monotonic() - waited)
@@ -1279,7 +1306,10 @@ class Pipeline:
         abgeschlossen (vorgelegt oder wegen Sicherheitsbedenken beendet); sonst das letzte Urteil.
         """
         for runde in range(1, MAX_BEFUNDRUNDEN + 1):
+            # _finalize(durch="Entwicklermodell") beendet den Auftrag NIE selbst: bei False ist der gepruefte
+            # Stand von vorher wiederhergestellt und der Auftrag laeuft weiter (Status "running").
             if not self._finalize(job, requirement, spec, bench_source, v, durch="Entwicklermodell"):
+                assert job["status"] == "running"
                 return v
             final = self._codex_review(job, requirement, spec, f"Abschlusspruefung der Modellkorrektur {runde}")
             if final["passed"]:
@@ -1303,6 +1333,13 @@ class Pipeline:
         """
         q = job["korrektur_von"]
         requirement, spec = q["requirement"], q["spec"]
+        if (q["verdict"] or {}).get("sicherheitsbedenken"):      # dieselbe Schranke wie im regulaeren Weg
+            raise Blocked("Das Ausgangsurteil enthaelt Sicherheitsbedenken: "
+                          + "; ".join(q["verdict"]["sicherheitsbedenken"])
+                          + " Bei Sicherheitsbedenken findet keine Korrektur statt.")
+        bench_source = None                                      # urspruenglicher Abnahme-Benchmark gilt weiter
+        if job["acceptance"]:
+            bench_source = (self.source_root / BENCHMARKS[job["acceptance"]]).read_text(encoding="utf-8")
         job["spec"], job["cap_id"] = spec, spec["cap_id"]
         self._set_code(job, q["code"], f"Ausgangsstand aus Auftrag {q['job']}")
         problem = self._tests_problem(q["tests"])
@@ -1311,13 +1348,15 @@ class Pipeline:
         ok, mutation, feedback = self._mutation_check(job, q["tests"])
         if ok:
             ok, report, feedback = self._run_tests(job, q["code"], q["tests"])
+        if ok and bench_source:
+            ok, feedback = self._run_benchmark(job, q["code"], bench_source)
         if not ok:
             raise Failed("Der Ausgangsstand besteht die Sandbox-Pruefungen nicht: " + str(feedback)[:800])
         job["tests_source"], job["test_report"], job["mutation_report"] = q["tests"], report, mutation
         self._demo(job, spec, q["code"])
         self._version_and_register(job, spec, q["code"], q["tests"])
-        v = self._befundrunden(job, requirement, spec, None, q["verdict"])
-        if v is not None:
+        v = self._befundrunden(job, requirement, spec, bench_source, q["verdict"])
+        if v is not None and job["status"] == "running":
             self._write_artifacts(job)
             self._finish(job, "review_failed", "Die Korrektur der Pruefbefunde durch das Entwicklermodell ist "
                          "nicht gelungen oder hat die Abschlusspruefung nicht bestanden: "
@@ -1325,7 +1364,8 @@ class Pipeline:
 
     def new_correction_job(self, quelle: dict) -> dict:
         """quelle: {"job", "requirement", "spec", "code", "tests", "verdict"} eines frueheren Auftrags."""
-        job = self.new_job("Korrektur der Pruefbefunde: " + quelle["requirement"][:300])
+        job = self.new_job("Korrektur der Pruefbefunde: " + quelle["requirement"][:300],
+                           quelle.get("acceptance"))
         job["korrektur_von"] = quelle
         self.jobs.save(job)
         return job

@@ -1038,7 +1038,7 @@ class _Quota(LLMClient):
 
     def chat(self, system, user, *, purpose, **kw):
         self.n += 1
-        raise LLMUnavailable(self.error)
+        raise LLMUnavailable(self.error, kontingent=self.error.startswith("HTTP 429"))
 
 
 @needs_bwrap
@@ -1061,7 +1061,7 @@ def test_other_errors_are_not_hidden_by_a_model_switch_and_switches_are_bounded(
     with pytest.raises(LLMUnavailable, match="400"):
         fb.chat("s", "u", purpose="analyse")
     assert ersatz.calls == [] and fb.wechsel == []
-    alle = fallback.FallbackClient([("a", _Quota("quota exceeded")), ("b", _Quota("HTTP 429: rate limit exceeded"))])
+    alle = fallback.FallbackClient([("a", _Quota("HTTP 429: quota exceeded")), ("b", _Quota("HTTP 429: rate limit exceeded"))])
     with pytest.raises(LLMUnavailable, match="aller qualifizierten Modelle"):
         alle.chat("s", "u", purpose="analyse")
     assert alle.status()["available"] is False           # beide gesperrt: kein Pendeln, kein Dauerversuch
@@ -1101,13 +1101,17 @@ def test_correction_job_lets_the_developer_model_fix_findings_of_an_existing_cap
 def test_review_findings_of_the_change_itself(tmp_path, monkeypatch):
     from hermes_cap.llm import fallback
     # Anfragefehler mit dem Wort "quota" ist KEIN Kontingentfall
-    assert not fallback.kontingent_erschoepft("HTTP 400: invalid quota parameter")
-    assert fallback.kontingent_erschoepft("HTTP 429: Too many requests")
+    assert not fallback.kontingent_erschoepft(LLMUnavailable("HTTP 429: too many requests"))   # Text allein zaehlt nicht
+    assert fallback.kontingent_erschoepft(LLMUnavailable("limit", kontingent=True))
     # zweite Instanz auf demselben Auftragsspeicher fuehrt denselben Auftrag nicht noch einmal aus
     p = make(tmp_path, HAPPY)
     job = p.new_job("Woerter zaehlen")
-    (p.jobs.dir / f"{job['id']}.uebernommen").write_text("")
+    import fcntl
+    fd = os.open(p.jobs.dir / f"{job['id']}.sperre", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)             # "anderer Prozess" haelt den Auftrag
     assert p.run(job["id"])["status"] == "queued" and p.llm.calls == []
+    os.close(fd)                                               # Prozess beendet/abgestuerzt: Sperre ist frei
+    assert p.run(job["id"])["status"] == "awaiting_approval"   # keine verwaiste Sperre
     # Fehler in der Vorabpruefung setzt den Auftrag nicht fest
     p2 = make(tmp_path / "b", HAPPY)
     monkeypatch.setattr(p2, "freigabe_bereit", lambda: (_ for _ in ()).throw(RuntimeError("kaputt")))
@@ -1125,3 +1129,17 @@ def test_review_findings_of_the_change_itself(tmp_path, monkeypatch):
     monkeypatch.setattr(p3, "_ask", ask)
     job3 = run(p3)
     assert job3["status"] == "blocked" and rv.finalize_inputs == []
+
+
+@needs_bwrap
+def test_correction_job_keeps_safety_gate_and_substitute_attempts_count(tmp_path):
+    from hermes_cap.llm.fallback import FallbackClient
+    p = make(tmp_path, {})
+    job = p.new_correction_job({"job": "x", "requirement": "r", "spec": SPEC, "code": GOOD, "tests": TESTS,
+                                "verdict": {"sicherheitsbedenken": ["liest Dateien"], "befunde": []}})
+    p.run(job["id"])
+    assert p.jobs.get(job["id"])["status"] == "blocked" and p.llm.calls == []
+    fb = FallbackClient([("leer", _Quota("HTTP 429: limit")), ("ersatz", FakeLLM(HAPPY))])
+    p2 = Pipeline(tmp_path / "z", llm=fb, reviewer=FakeReviewer(), source_root=None)
+    job2 = run(p2)
+    assert job2["model"]["anfragen"] == len(job2["model"]["calls"]) + 1     # der Fehlversuch zaehlt mit
