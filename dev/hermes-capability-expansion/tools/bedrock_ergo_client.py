@@ -114,7 +114,9 @@ class BedrockErgoClient(LLMClient):
 
     def chat(self, system, user, *, purpose, think=True, json_format=False, frist_s=900,
              temperature=0.2, max_tokens=8000):
-        body = {"model": self._resolve(), "temperature": temperature, "max_tokens": int(max_tokens),
+        # Ergo nimmt als Temperatur nur seinen festen Wert 1 an (HTTP 400 bei jedem anderen Wert): der Parameter
+        # wird deshalb nicht gesendet. Das ist ein Unterschied zu den anderen Modellen des Vergleichs (0,2).
+        body = {"model": self._resolve(), "max_tokens": int(max_tokens),
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         started = time.monotonic()
         resp = self._post(body, min(float(frist_s), 900.0))

@@ -923,6 +923,7 @@ def test_bedrock_dev_adapter_never_leaks_the_key_and_uses_fixed_region(tmp_path,
     assert res.text == "hallo" and res.prompt_tokens == 7 and res.model == "bedrock:ergo-1.0"
     assert all(u.startswith("https://bedrock-runtime.eu-north-1.amazonaws.com/") for u, _, _ in seen)
     assert all(a == "Bearer " + secret for _, a, _ in seen)
+    assert all("temperature" not in b for _, _, b in seen)      # Ergo lehnt jede Temperatur ausser 1 ab
     assert secret not in json.dumps(st) and secret not in json.dumps(res.evidence())
     # Fehlertexte: der Schluessel wird ersetzt, auch wenn der Dienst ihn zurueckspiegelt
     monkeypatch.setattr(bc, "MODEL_IDS", ("eu.amazon.ergo-1.0",))
