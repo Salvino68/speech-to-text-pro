@@ -111,3 +111,14 @@ Alle drei sind kleine Aenderungen; die Umsetzung braucht Ihre Freigabe fuer eine
 
 ### Laufende Entwicklungsprozesse
 Keine. Keine Erinnerungen, keine Hintergrundauftraege. Architektur eingefroren.
+
+## Nachtrag 08.12.2026, 15:20 CET (genehmigte Zusatzrunde)
+
+- JARVIS-Werkzeug `sensor_verlauf`: Abschlusspruefung BESTANDEN, Echtdaten-Pruefung bestanden. Committet in `~/jarvis3` als `3a50ed6`
+  (Elternteil = eingespielter Stand `158953b`). NICHT beim Deployment-Gate eingereicht, NICHT installiert, ohne Eintrag in `mc_politik.json` fuer niemanden freigegeben.
+- Uebernahmewerkzeug `tools/capability_uebernehmen.py` (HERMES `8ead61c`): Symlink-Wettlauf und Zwischendatei behoben und von der Pruefung bestaetigt.
+  Ein verbleibender Befund (mittel, schliesst sicher ab): Pruefsumme der Kopie wird mit anderer Zeilenende-Behandlung gebildet als die Pruefung der Quelle
+  (`read_text` vs. `decode`); Code mit CRLF-Zeilenenden wuerde faelschlich abgewiesen. Die Faehigkeit `sensor.zeitreihen_auswertung` enthaelt kein CR, ist also nicht betroffen.
+  Nicht korrigiert (Runde verbraucht); Korrektur: Kopie mit `read_bytes().decode()` pruefen.
+- Einrichtungsskript der Freigabe-Identitaet unveraendert (SHA-256 `865ac4cf8d29eb68c3709bb862c4746172cf608db002f78c95d48702c6191696`).
+- Laufende Entwicklungsprozesse: keine.
