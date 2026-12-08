@@ -262,6 +262,9 @@ def wait_for_idle_center():
 def make_client(model: str):
     """'bedrock:ergo-1.0' -> separater Entwicklungsadapter (Amazon Bedrock eu-north-1, kein Koordinator,
     kein JARVIS-Gateway); alles andere wie bisher ueber den Koordinator von Mission Control."""
+    if "," in model:            # "A,B,C": A entwickelt; bei ausgeschoepftem Kontingent uebernimmt sofort B, dann C
+        from hermes_cap.llm.fallback import FallbackClient
+        return FallbackClient([(m, make_client(m)) for m in model.split(",")])
     if model.startswith("bedrock:"):
         from bedrock_ergo_client import BedrockErgoClient
         return BedrockErgoClient()
@@ -270,6 +273,10 @@ def make_client(model: str):
 
 def unload_own(model: str) -> None:
     """After a run, a local comparison model (never the HERMES main model) is unloaded again."""
+    if "," in model:
+        for m in model.split(","):
+            unload_own(m)
+        return
     if model.startswith("bedrock:"):
         return
     client = ComparisonClient(model)
@@ -282,7 +289,7 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
             exclusive: bool = True, task: str = "electricity") -> dict:
     if exclusive:
         wait_for_idle_center()
-    safe = model.replace(":", "_").replace("/", "_")
+    safe = model.replace(":", "_").replace("/", "_").replace(",", "+")
     data_dir = out_dir / f"{safe}_{task}_run{idx}"
     GUARD_WAITS.clear()
     MAIN_UNLOADS.clear()
@@ -415,6 +422,27 @@ def record(out_dir: Path, model: str, idx: int, commit: str, phase: str, exclusi
     return res
 
 
+PREISE = {"bedrock:ergo-1.0": (1.0, 3.0)}      # $ je Mio Eingabe-/Ausgabe-Token (nur fuer die Kostenangabe)
+
+
+def bilanz(out_dir: Path) -> str:
+    """Automatische Auswertung direkt nach Abschluss: je Lauf Ergebnis, Qualitaet, Zeiten getrennt, Kosten."""
+    lines = []
+    f = out_dir / "results.jsonl"
+    for z in (f.read_text(encoding="utf-8").splitlines() if f.exists() else []):
+        r = json.loads(z)
+        a = r.get("modell_allein") or {}
+        ein, aus = a.get("prompt_tokens") or 0, a.get("completion_tokens") or 0
+        preis = PREISE.get(str(r.get("model")).split(",")[0])
+        kosten = " | %.3f $" % (ein / 1e6 * preis[0] + aus / 1e6 * preis[1]) if preis else ""
+        lines.append(f"{r.get('model')} {r.get('auftrag')} | {r.get('status')} -> {r.get('ergebnis')} | Vorlage an MC: "
+                     f"{r.get('vorlage_an_mission_control')} | gesamt {r.get('dauer_gesamt_s')} s | Token {ein}/{aus}{kosten}")
+        lines.append("   allein: " + json.dumps(a, ensure_ascii=False))
+        lines.append("   zeiten: " + json.dumps(r.get("zeiten"), ensure_ascii=False))
+        lines.append("   grund : " + str(r.get("status_reason") or "")[:500].replace("\n", " "))
+    return "\n".join(lines) + "\n"
+
+
 def main():
     """
     model_comparison.py <out_dir> --tasks <task>... --models <model>...
@@ -429,7 +457,7 @@ def main():
     tasks = rest[rest.index("--tasks") + 1:rest.index("--models")]
     models = rest[rest.index("--models") + 1:]
     assert all(t in TASKS for t in tasks), "unbekannter Auftrag"
-    LOCAL_COMPARISON_MODELS.update(m for m in models if not m.endswith(":cloud") and not m.startswith("bedrock:"))
+    LOCAL_COMPARISON_MODELS.update(m for ms in models for m in ms.split(",") if not m.endswith(":cloud") and not m.startswith("bedrock:"))
     out_dir.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%h"],
                             capture_output=True, text=True).stdout.strip()
@@ -437,6 +465,8 @@ def main():
         for model in models:
             record(out_dir, model, idx, commit, "hauptvergleich", True, task)
     print("HAUPTVERGLEICH FERTIG", flush=True)
+    (out_dir / "bilanz.txt").write_text(bilanz(out_dir), encoding="utf-8")   # Auswertung unmittelbar danach
+    print(bilanz(out_dir), flush=True)
 
 
 if __name__ == "__main__":

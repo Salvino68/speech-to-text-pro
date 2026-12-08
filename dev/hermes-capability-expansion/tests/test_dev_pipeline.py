@@ -14,6 +14,7 @@ import pytest
 from hermes_cap.approval.gate import ApprovalGate
 from hermes_cap.autonomy.codecheck import check_code
 from hermes_cap.autonomy.pipeline import Pipeline, extract_python
+from hermes_cap.autonomy import pipeline as pipeline_module
 from hermes_cap.autonomy.sandbox_exec import SandboxExecutor
 from hermes_cap.llm.client import LLMClient, LLMResult, LLMUnavailable
 from hermes_cap.registry.schema import CapabilityStatus
@@ -1023,3 +1024,58 @@ def test_missing_approval_prerequisites_are_detected_before_development(tmp_path
     p3 = make(tmp_path / "bereit", HAPPY)
     assert p3.freigabe_bereit() == (True, [])
     assert run(p3)["status"] == "awaiting_approval"
+
+
+# ── Ereignisgesteuerte Weiterverarbeitung: Ersatzmodell, Schutz vor Doppelausfuehrung und Schleifen ──
+
+class _Quota(LLMClient):
+    def __init__(self, error):
+        self.error, self.n = error, 0
+
+    def status(self):
+        return {"available": True, "model": "leer", "reason": ""}
+
+    def chat(self, system, user, *, purpose, **kw):
+        self.n += 1
+        raise LLMUnavailable(self.error)
+
+
+@needs_bwrap
+def test_exhausted_quota_switches_immediately_to_qualified_substitute(tmp_path):
+    from hermes_cap.llm.fallback import FallbackClient
+    leer = _Quota("HTTP 429: Too many requests - usage limit reached")
+    fb = FallbackClient([("leer", leer), ("ersatz", FakeLLM(HAPPY))])
+    p = Pipeline(tmp_path / "data", llm=fb, reviewer=FakeReviewer(), source_root=None)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert leer.n == 1                                   # erschoepftes Modell wird nicht erneut bemueht
+    assert fb.wechsel[0]["von"] == "leer" and fb.wechsel[0]["nach"] == "ersatz"
+    assert job["model"]["name"] == "fake-model"
+
+
+def test_other_errors_are_not_hidden_by_a_model_switch_and_switches_are_bounded():
+    from hermes_cap.llm import fallback
+    ersatz = FakeLLM(HAPPY)
+    fb = fallback.FallbackClient([("defekt", _Quota("HTTP 400: ungueltige Anfrage")), ("ersatz", ersatz)])
+    with pytest.raises(LLMUnavailable, match="400"):
+        fb.chat("s", "u", purpose="analyse")
+    assert ersatz.calls == [] and fb.wechsel == []
+    alle = fallback.FallbackClient([("a", _Quota("quota exceeded")), ("b", _Quota("rate limit"))])
+    with pytest.raises(LLMUnavailable, match="aller qualifizierten Modelle"):
+        alle.chat("s", "u", purpose="analyse")
+    assert alle.status()["available"] is False           # beide gesperrt: kein Pendeln, kein Dauerversuch
+
+
+@needs_bwrap
+def test_job_runs_exactly_once_and_model_calls_are_capped(tmp_path, monkeypatch):
+    p = make(tmp_path, HAPPY)
+    job = p.new_job("Woerter zaehlen")
+    p.run(job["id"])
+    calls = len(p.llm.calls)
+    again = p.run(job["id"])                             # zweiter Ausloeser desselben Auftrags
+    assert len(p.llm.calls) == calls and again["status"] == "awaiting_approval"
+    assert sum(1 for e in again["events"] if e["type"] == "START") == 1
+    monkeypatch.setattr(pipeline_module, "MAX_MODEL_CALLS", 1)
+    p2 = make(tmp_path / "grenze", HAPPY)
+    job2 = run(p2)
+    assert job2["status"] == "failed" and "Obergrenze" in job2["status_reason"] and len(p2.llm.calls) == 1

@@ -65,6 +65,7 @@ MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
 MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
 MAX_FINALIZE_ATTEMPTS = 2    # Codex finalisation attempts (second one gets the sandbox failure report)
 ANALYSE_MAX_TOKENS = 24000   # output budget of the analysis (reasoning shares this budget)
+MAX_MODEL_CALLS = 40         # harte Obergrenze der Modellaufrufe je Auftrag (alle Schleifen zusammen)
 MIN_TESTS = 6
 CATEGORIES = ("normalfall", "grenzfall", "negativfall", "fehlerfall")
 
@@ -378,6 +379,7 @@ class Pipeline:
             env_parallel = 1
         self.parallel = max(1, min(8, parallel if parallel is not None else env_parallel))
         self._slots = threading.BoundedSemaphore(self.parallel)
+        self._gestartet = set()
         # Befunde der unabhaengigen Pruefung zuerst vom Entwicklermodell selbst beheben lassen (danach
         # gelten dieselben unveraenderlichen Pruefungen und eine separate Abschlusspruefung).
         self.entwickler_korrektur = os.environ.get("HERMES_CAP_ENTWICKLER_KORREKTUR", "") == "1"
@@ -459,6 +461,8 @@ class Pipeline:
 
     def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
         self._check_killswitch()
+        if len(job["model"]["calls"]) >= MAX_MODEL_CALLS:      # Schutz vor unkontrollierten Wiederholungen
+            raise Failed(f"Obergrenze von {MAX_MODEL_CALLS} Modellaufrufen je Auftrag erreicht - Abbruch.")
         self._stage(job, f"Modell arbeitet: {title}")
         started = time.monotonic()
         try:
@@ -472,6 +476,12 @@ class Pipeline:
         self._zeit(job, "modell_wartezeit_s", wall - min(wall, res.duration_s or 0))
         call = {"purpose": purpose, "title": title, **res.evidence()}
         with self._job_lock:
+            vorher = job["model"]["name"]
+            if vorher and vorher != res.model:
+                job["model"].setdefault("wechsel", []).append({"von": vorher, "nach": res.model, "zweck": purpose})
+                self._event(job, "MODELLWECHSEL", f"Ersatzmodell uebernimmt: {res.model}",
+                            f"{vorher} war nicht verfuegbar (Kontingent); der Schritt '{title}' lief ohne "
+                            f"Wartezeit auf dem qualifizierten Ersatzmodell {res.model}.")
             job["model"]["name"] = res.model
             job["model"]["calls"].append(call)
             job["truncated_calls"] += int(res.truncated)
@@ -527,6 +537,10 @@ class Pipeline:
     def run(self, job_id: str) -> dict:
         """Run one job to its end state. Up to `self.parallel` independent jobs run at the same time."""
         job = self.jobs.get(job_id)
+        with self._job_lock:               # jeder Auftrag wird genau einmal ausgefuehrt
+            if job is None or job["status"] != "queued" or job_id in self._gestartet:
+                return job
+            self._gestartet.add(job_id)
         waited = time.monotonic()
         with self._slots:
             self._zeit(job, "warteschlange_s", time.monotonic() - waited)
