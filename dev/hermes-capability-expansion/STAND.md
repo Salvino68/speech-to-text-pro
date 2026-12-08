@@ -1,6 +1,6 @@
 # HERMES Capability Expansion – Stand nach der Neuausrichtung
 
-Stand: 08.12.2026, 14:30 CET. Die Architektur ist eingefroren. Entwickelt wird nur noch auf
+Stand: 08.12.2026, 15:10 CET (Nachtrag unten: Gate 5.4 eingerichtet, Freigabe-Identitaet und Sensorabfrage vorbereitet). Die Architektur ist eingefroren. Entwickelt wird nur noch auf
 ausdrücklichen Auftrag des Eigentümers.
 
 ## Arbeitsweise (verbindlich)
@@ -79,3 +79,35 @@ oder zeitgesteuerten Aufgaben dieser Arbeit mehr eingeplant.
 1. Deployment-Gate 5.4 einrichten (übergebener Installationsbefehl, einmal als root).
 2. Mission-Control-Schlüssel einrichten und den Signaturauslöser festlegen.
 3. Auftrag zur Abnahme der Sensorabfrage: Übernahme ins Center und Anbindung an JARVIS.
+
+
+## Nachtrag 08.12.2026, 15:10 CET
+
+### Deployment-Gate 5.4 – eingerichtet und abgenommen
+Aktive Version `20261208-143803-158953b46e2d`, Notfallversion `bestand-20261208-143751`, Urteil EINGESPIELT. Der Server nutzt
+dafuer das klassische sudo 1.9.17p2 (per update-alternatives statt sudo-rs). Eine Testanfrage mit nicht abstammendem Commit wurde
+abgelehnt (Mindestabstand), nichts installiert.
+
+### Freigabe-Identitaet von Mission Control – vorbereitet, NICHT eingerichtet
+- `betrieb/hermes-mc-freigabe-einrichten` (Stand `44bf764`, SHA-256 `865ac4cf8d29eb68c3709bb862c4746172cf608db002f78c95d48702c6191696`),
+  Kopie unter `~/hermes-mc-setup/`. Legt Benutzer `hermes-mc`, Ed25519-Schluessel, oeffentlichen Schluessel `/etc/hermes/mc_public_key.hex`,
+  root-eigenen Helfer `/usr/local/sbin/hermes-mc-freigabe` und eine sudo-Regel (nur Eigentuemer, nur mit Passwort) an.
+- Der Helfer signiert nur nach Terminalbestaetigung (erste 12 Zeichen des Manifest-Hashs). Kein Dienst, kein Hintergrundprozess.
+- Unabhaengige Pruefung: Das Skript selbst hat in der dritten Runde keinen offenen Befund. Offen sind zwei Befunde am Uebernahmewerkzeug (unten).
+- Grenze: Das Center laeuft unter dem Benutzer andreas; seine Schluesselkonfiguration ist dort aenderbar. Freigaben im Center
+  aktivieren nichts (Shadow-Modus), Installationen laufen nur ueber das root-Gate.
+
+### Sensorabfrage fuer JARVIS – Code fertig, NICHT freigabefaehig (Pruefung 3 nicht bestanden), NICHT committet
+- Dateien im Arbeitsverzeichnis `~/jarvis3` (uncommitted): `sensor_verlauf.py`, `faehigkeiten/sensor_zeitreihen_auswertung_0_1_0.py`
+  (SHA-256 `a7783dd1ff94...`), `test/nachweis_sensor_verlauf.py` und eine Importzeile in `werkzeuge.py`. Produktiv (/opt/jarvis3) nichts davon.
+- Ohne Eintrag in `mc_politik.json` ist das Werkzeug fuer niemanden freigegeben (Eigentuemerdatei, nicht geaendert).
+- Echtdaten-Pruefung mit Ihrer Home-Assistant-Instanz: 5 Faelle, alle Felder gleich der Referenzloesung.
+
+### Offene Befunde der letzten Pruefung (zwei Korrekturrunden verbraucht, nicht weiter bearbeitet)
+1. Uebernahmewerkzeug: Symlink-Wettlauf in der Quelle (hoch, setzt schreibenden Angreifer im Quellverzeichnis voraus): mit O_NOFOLLOW lesen und die gelesenen Bytes pruefen.
+2. Uebernahmewerkzeug: feste Zwischendatei `jobs/<id>.tmp` (mittel): exklusiv per mkstemp anlegen.
+3. sensor_verlauf: Raumfilter arbeitet auf dem auf 80 Zeichen gekuerzten Namen (mittel, Fehler der letzten Korrektur): mit vollem Namen filtern, nur die Anzeige kuerzen.
+Alle drei sind kleine Aenderungen; die Umsetzung braucht Ihre Freigabe fuer eine weitere Runde.
+
+### Laufende Entwicklungsprozesse
+Keine. Keine Erinnerungen, keine Hintergrundauftraege. Architektur eingefroren.
