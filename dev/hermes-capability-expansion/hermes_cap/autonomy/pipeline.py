@@ -1200,6 +1200,8 @@ class Pipeline:
         out = {"modell_eigenstaendig": [], "codex_finalisiert": [], "nicht_erfolgreich": 0,
                "technisches_limit": 0, "blockiert_oder_abgedeckt": 0, "in_arbeit": 0}
         for j in self.jobs.list():
+            if j["status"] in ("awaiting_approval", "approved") and not j.get("origin"):
+                j["origin"] = "modell_eigenstaendig"   # jobs from before the finalisation phase existed
             if j["status"] in ("awaiting_approval", "approved") and j.get("origin") in out:
                 out[j["origin"]].append({"job": j["id"], "cap_id": j["cap_id"], "version": j["version"],
                                          "modell": j["model"]["name"]})

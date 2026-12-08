@@ -29,6 +29,7 @@ import sys as _s; _s.path.insert(0, '/home/andreas/jarvis3'); import testschutz 
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
