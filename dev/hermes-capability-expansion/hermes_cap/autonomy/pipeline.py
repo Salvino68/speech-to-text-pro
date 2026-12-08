@@ -65,6 +65,7 @@ MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
 MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
 MAX_FINALIZE_ATTEMPTS = 2    # Codex finalisation attempts (second one gets the sandbox failure report)
 ANALYSE_MAX_TOKENS = 24000   # output budget of the analysis (reasoning shares this budget)
+MAX_BEFUNDRUNDEN = 2         # Runden, in denen das Entwicklermodell Pruefbefunde selbst behebt
 MAX_MODEL_CALLS = 40         # harte Obergrenze der Modellaufrufe je Auftrag (alle Schleifen zusammen)
 MIN_TESTS = 6
 CATEGORIES = ("normalfall", "grenzfall", "negativfall", "fehlerfall")
@@ -382,7 +383,7 @@ class Pipeline:
         self._gestartet = set()
         # Befunde der unabhaengigen Pruefung zuerst vom Entwicklermodell selbst beheben lassen (danach
         # gelten dieselben unveraenderlichen Pruefungen und eine separate Abschlusspruefung).
-        self.entwickler_korrektur = os.environ.get("HERMES_CAP_ENTWICKLER_KORREKTUR", "") == "1"
+        self.entwickler_korrektur = os.environ.get("HERMES_CAP_ENTWICKLER_KORREKTUR", "1") != "0"
         self._job_lock = threading.RLock()      # ein Auftrag kann zwei Modellanfragen gleichzeitig stellen
         self._git_lock = threading.Lock()
         self._approve_lock = threading.Lock()
@@ -616,6 +617,8 @@ class Pipeline:
         self._event(job, "BEREIT", "Voraussetzungen geprueft",
                     f"Modell {st['model']} ueber Mission Control erreichbar · bwrap-Sandbox vorhanden")
 
+        if job.get("korrektur_von"):
+            return self._korrigieren(job)
         requirement = job["description"]
         bench_source = None
         if job["acceptance"]:
@@ -1244,17 +1247,9 @@ class Pipeline:
                                 + "; ".join(v["sicherheitsbedenken"]) + " Bei Sicherheitsbedenken "
                                 "findet keine Finalisierung statt. Die Faehigkeit bleibt Entwurf.")
         if self.entwickler_korrektur:
-            if self._finalize(job, requirement, spec, bench_source, v, durch="Entwicklermodell"):
-                final = self._codex_review(job, requirement, spec, "Abschlusspruefung der Modellkorrektur")
-                if final["passed"]:
-                    job["origin"] = "modell_nach_befund_korrigiert"
-                    return self._submit(job)
-                v = final["verdict"]
-                if v.get("sicherheitsbedenken"):
-                    self._write_artifacts(job)
-                    return self._finish(job, "review_failed",
-                                        "Der Pruefer hat nach der Modellkorrektur Sicherheitsbedenken gemeldet: "
-                                        + "; ".join(v["sicherheitsbedenken"]) + " Die Faehigkeit bleibt Entwurf.")
+            v = self._befundrunden(job, requirement, spec, bench_source, v)
+            if v is None:
+                return
         if not self._finalize(job, requirement, spec, bench_source, v):
             return
         final = self._codex_review(job, requirement, spec, "Separate Abschlusspruefung")
@@ -1266,6 +1261,64 @@ class Pipeline:
                                 + " Sie bleibt Entwurf und wird Mission Control nicht vorgelegt.")
         job["origin"] = "codex_finalisiert"
         self._submit(job)
+
+    def _befundrunden(self, job, requirement, spec, bench_source, v):
+        """
+        Das Entwicklermodell behebt die Befunde der unabhaengigen Pruefung selbst (hoechstens
+        MAX_BEFUNDRUNDEN Runden, jede mit separater Abschlusspruefung). Rueckgabe None: Auftrag ist
+        abgeschlossen (vorgelegt oder wegen Sicherheitsbedenken beendet); sonst das letzte Urteil.
+        """
+        for runde in range(1, MAX_BEFUNDRUNDEN + 1):
+            if not self._finalize(job, requirement, spec, bench_source, v, durch="Entwicklermodell"):
+                return v
+            final = self._codex_review(job, requirement, spec, f"Abschlusspruefung der Modellkorrektur {runde}")
+            if final["passed"]:
+                job["origin"] = "modell_nach_befund_korrigiert"
+                self._submit(job)
+                return None
+            v = final["verdict"]
+            if v.get("sicherheitsbedenken"):
+                self._write_artifacts(job)
+                self._finish(job, "review_failed",
+                             "Der Pruefer hat nach der Modellkorrektur Sicherheitsbedenken gemeldet: "
+                             + "; ".join(v["sicherheitsbedenken"]) + " Die Faehigkeit bleibt Entwurf.")
+                return None
+        return v
+
+    def _korrigieren(self, job: dict) -> None:
+        """
+        Korrekturauftrag: eine vorhandene Faehigkeit (Anforderung, Spezifikation, Code, Tests, Befunde der
+        Pruefung) wird vom Entwicklermodell korrigiert. Ausgangsstand und Korrektur durchlaufen dieselben
+        Sandbox-Pruefungen; vorgelegt wird nur nach bestandener unabhaengiger Abschlusspruefung.
+        """
+        q = job["korrektur_von"]
+        requirement, spec = q["requirement"], q["spec"]
+        job["spec"], job["cap_id"] = spec, spec["cap_id"]
+        self._set_code(job, q["code"], f"Ausgangsstand aus Auftrag {q['job']}")
+        problem = self._tests_problem(q["tests"])
+        if problem:
+            raise Failed("Ausgangstests unzulaessig: " + problem)
+        ok, mutation, feedback = self._mutation_check(job, q["tests"])
+        if ok:
+            ok, report, feedback = self._run_tests(job, q["code"], q["tests"])
+        if not ok:
+            raise Failed("Der Ausgangsstand besteht die Sandbox-Pruefungen nicht: " + str(feedback)[:800])
+        job["tests_source"], job["test_report"], job["mutation_report"] = q["tests"], report, mutation
+        self._demo(job, spec, q["code"])
+        self._version_and_register(job, spec, q["code"], q["tests"])
+        v = self._befundrunden(job, requirement, spec, None, q["verdict"])
+        if v is not None:
+            self._write_artifacts(job)
+            self._finish(job, "review_failed", "Die Korrektur der Pruefbefunde durch das Entwicklermodell ist "
+                         "nicht gelungen oder hat die Abschlusspruefung nicht bestanden: "
+                         + str(v.get("begruendung", ""))[:800] + " Nichts wird Mission Control vorgelegt.")
+
+    def new_correction_job(self, quelle: dict) -> dict:
+        """quelle: {"job", "requirement", "spec", "code", "tests", "verdict"} eines frueheren Auftrags."""
+        job = self.new_job("Korrektur der Pruefbefunde: " + quelle["requirement"][:300])
+        job["korrektur_von"] = quelle
+        self.jobs.save(job)
+        return job
 
     def _developer_fix(self, job, requirement, spec, code, tests, verdict, feedback) -> dict:
         """The developer model corrects review findings itself. Same result shape as reviewer.finalize()."""

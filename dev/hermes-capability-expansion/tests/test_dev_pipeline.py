@@ -1080,3 +1080,18 @@ def test_job_runs_exactly_once_and_model_calls_are_capped(tmp_path, monkeypatch)
     p2 = make(tmp_path / "grenze", HAPPY)
     job2 = run(p2)
     assert job2["status"] == "failed" and "Obergrenze" in job2["status_reason"] and len(p2.llm.calls) == 1
+
+
+@needs_bwrap
+def test_correction_job_lets_the_developer_model_fix_findings_of_an_existing_capability(tmp_path):
+    rv = FakeReviewer(verdicts=("nicht_bestanden", "bestanden"))
+    p = make(tmp_path, {"befundkorrektur": [_fix_answer(), _fix_answer()]}, reviewer=rv)
+    quelle = {"job": "alt12345", "requirement": "Woerter zaehlen", "spec": SPEC, "code": GOOD, "tests": TESTS,
+              "verdict": {"begruendung": "Randfall", "befunde": [{"schwere": "mittel", "text": "OverflowError"}]}}
+    job = p.new_correction_job(quelle)
+    p.run(job["id"])
+    job = p.jobs.get(job["id"])
+    assert job["status"] == "review_failed" or job["status"] == "awaiting_approval"
+    assert "OverflowError" in p.llm.calls[0][1]                       # Befund ging an das Entwicklermodell
+    assert len(rv.review_inputs) >= 1 and rv.finalize_inputs == []    # Codex prueft nur, korrigiert nicht
+    assert p.store.get("text.word_count", "0.1.0").implementation.code_sha256 != job["code_sha256"]
