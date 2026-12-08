@@ -80,6 +80,7 @@ def _job_summary(job: dict) -> dict:
     out = {k: job.get(k) for k in keys}
     out["model"] = job["model"].get("name")
     out["name"] = (job.get("spec") or {}).get("name")
+    out["origin"] = job.get("origin")
     return out
 
 
@@ -156,6 +157,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/jobs/"):
             job = _pipeline.jobs.get(path.split("/")[3])
             self._send(200, job) if job else self._send(404, {"error": "Auftrag nicht gefunden"})
+        elif path == "/api/statistik":
+            self._send(200, _pipeline.statistics())
         elif path == "/api/registry":
             self._send(200, [cap_to_dict(c) for c in _pipeline.store.list_all()])
         elif path == "/api/audit":

@@ -151,17 +151,21 @@ $("go").onclick = function(){
 function poll(){
   api("/api/jobs").then(function(jobs){
     S.jobs = jobs; renderList();
+    api("/api/statistik").then(function(st){ S.stats = st; });
     if (S.job) api("/api/jobs/" + S.job).then(function(j){ if (j.id) renderDetail(j); });
   }).catch(function(){});
 }
 function renderList(){
   var box = $("joblist"); box.textContent = "";
   if (S.job) { box.appendChild(el("p", {}, [el("button", {class:"link", text:"← Alle Entwicklungen", onclick:function(){ S.job = null; $("detail").textContent = ""; renderList(); }})])); return; }
+  if (S.stats) box.appendChild(el("div", {class:"card small"}, [el("b",{text:"Bilanz: "}),
+    S.stats.modell_eigenstaendig.length + " vom Modell eigenständig entwickelt · " + S.stats.codex_finalisiert.length + " erst durch Codex finalisiert · " + S.stats.nicht_erfolgreich + " nicht erfolgreich · " + S.stats.blockiert_oder_abgedeckt + " blockiert/abgedeckt"]));
   if (!S.jobs.length) { box.appendChild(el("div", {class:"card muted", text:"Noch keine Entwicklungsaufträge."})); return; }
   S.jobs.forEach(function(j){
     var st = ST[j.status] || ["info", j.status, ""];
     box.appendChild(el("div", {class:"card job", onclick:function(){ S.job = j.id; poll(); }}, [
       el("div", {class:"t"}, [el("b", {text: j.name || j.description}), el("span", {class:"small muted", text: fmtDate(j.created_at) + (j.cap_id ? " · " + j.cap_id + (j.version ? "@" + j.version : "") : "") + (j.status === "running" ? " · " + j.stage : "")})]),
+      j.origin ? chip(j.origin === "codex_finalisiert" ? "durch Codex finalisiert" : "Modell eigenständig", j.origin === "codex_finalisiert" ? "warn" : "ok") : null,
       chip(st[1], st[0] === "info" ? "" : st[0])
     ]));
   });
@@ -247,11 +251,12 @@ function renderDetail(j){
     box.appendChild(section("Testergebnisse", kids));
   }
 
+  var fz = j.finalization;
   if (j.verified && j.artifacts) {
     var out = S.demoOut[j.id];
     box.appendChild(section("Ausprobieren", [
       el("p", {class:"muted small", text:"Der Code läuft mit Ihrer Eingabe in der abgeschotteten DEV-Sandbox (kein Netzwerk, keine Dateien). Das ist ein Probelauf, keine produktive Ausführung."}),
-      kv("Erwartete Eingabe", sp.eingabeformat),
+      kv("Erwartete Eingabe", fz ? fz.eingabeformat : sp.eingabeformat),
       el("textarea", {id:"demo-in", class:"mono"}),
       el("p", {class:"small muted", style:"margin-top:8px", text:"Einstellungen (JSON, optional):"}),
       el("input", {id:"demo-par", type:"text", class:"mono"}),
@@ -264,10 +269,23 @@ function renderDetail(j){
     $("demo-par").value = keep["demo-par"] != null ? keep["demo-par"] : JSON.stringify(j.demo ? j.demo.params : {});
   }
 
+  var mr = j.model_result;
+  if (mr) box.appendChild(section("Wer hat was geleistet", [
+    kv("Entwicklungsmodell", mr.modell),
+    kv("Ergebnis des Modells allein", (mr.tests_bestanden != null ? mr.tests_bestanden + " eigene Tests bestanden" : "–") + (mr.benchmark_bestanden != null ? " · Abnahme-Benchmark " + (mr.benchmark_bestanden ? "bestanden" : "nicht bestanden") : "") + " · unabhängige Prüfung " + (mr.pruefung_bestanden ? "bestanden" : "nicht bestanden")),
+    kv("Einordnung", j.origin === "modell_eigenstaendig" ? "Vom Modell eigenständig erfolgreich entwickelt." : j.origin === "codex_finalisiert" ? "Erst durch die Codex-Finalisierung prüfungsreif geworden." : mr.pruefung_bestanden ? "–" : "Modellergebnis nicht prüfungsreif" + (fz ? "" : "; Finalisierung nicht gelungen oder nicht zulässig."))
+  ]));
+  if (fz) box.appendChild(section("Codex-Finalisierung", [
+    el("p", {class:"muted small", text:"Codex hat ausschließlich Text geliefert (gekapselt, ohne Befehlsausführung). Das Ergebnis hat dieselben unveränderlichen Prüfungen durchlaufen wie Modellcode: statische Sicherheitsprüfung, Sandbox-Tests, Abnahme-Benchmark."}),
+    kv("Versuche", fz.versuche), kv("Tests", fz.tests_anzahl_vorher + " → " + fz.tests_anzahl_nachher),
+    el("h3",{text:"Änderungen"}), el("ol", {}, fz.aenderungen.map(function(a){ return el("li",{text:a}); })),
+    det("fzdoc", "Dokumentation anzeigen", [el("pre", {text: fz.dokumentation_md})]),
+    det("fztests", "Tests vor der Finalisierung anzeigen", [el("pre", {class:"code", text: fz.tests_vorher})])
+  ]));
   var rv = j.review;
   if (rv) {
     var v = rv.verdict;
-    box.appendChild(section("Unabhängige Prüfung (Codex)", rv.available ? [
+    box.appendChild(section((rv.label || "Unabhängige Prüfung") + " (Codex)" + ((j.reviews || []).length > 1 ? " – " + j.reviews.length + ". Prüfung" : ""), rv.available ? [
       el("p", {}, [el("b", {class: rv.passed ? "p" : "f", text: rv.passed ? "Bestanden" : "Nicht bestanden"}), " · " + rv.reviewer + " · " + rv.duration_s + " s · geprüfter Code " + rv.code_sha256.slice(0,16) + "…"]),
       el("p", {text: v.begruendung}),
       kv("Anforderung inhaltlich erfüllt", v.erfuellt_anforderung ? "ja" : "nein"), kv("Tests aussagekräftig", v.tests_aussagekraeftig ? "ja" : "nein"),
@@ -276,6 +294,10 @@ function renderDetail(j){
     ] : [el("p", {class:"f", text:"Prüfung nicht verfügbar: " + rv.error}), el("p", {class:"muted", text:"Ohne unabhängige Prüfung wird nichts an Mission Control übergeben."})]));
   }
 
+  if ((j.reviews || []).length > 1) box.appendChild(section("Frühere Prüfung des Modellergebnisses (Codex)", [
+    el("p", {}, [el("b", {class:"f", text:"Nicht bestanden"}), " · geprüfter Code " + j.reviews[0].code_sha256.slice(0,16) + "…"]),
+    el("p", {text: j.reviews[0].verdict.begruendung}),
+    el("table", {}, [el("tr", {}, [el("th",{text:"Schwere"}), el("th",{text:"Befund"})])].concat(j.reviews[0].verdict.befunde.map(function(b){ return el("tr", {}, [el("td",{text:b.schwere}), el("td",{text:b.text})]); })))]));
   var ap = j.approval, keyOk = S.status && S.status.mc_public_key_configured;
   var apKids = [kv("Status", ap.state === "freigegeben" ? "kryptografisch freigegeben (Ed25519-Signatur gültig)" : ap.state === "wartet" ? "wartet auf Signatur von Mission Control" : "nicht vorgelegt"),
     el("p", {class:"muted small", text: ap.detail || ""})];

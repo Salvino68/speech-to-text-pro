@@ -15,8 +15,12 @@ For a requirement in natural language the pipeline
      real failure output, for a bounded number of rounds,
   7. optionally runs a hand-written independent acceptance benchmark,
   8. versions the artefacts, registers the capability as DRAFT,
-  9. obtains an independent Codex review,
- 10. only then moves it to PENDING_REVIEW for Mission Control.
+  9. obtains an independent Codex review of the model's own result,
+ 10. if that review finds fixable defects: lets Codex finalise (correct code,
+     extend tests, write documentation) - the result passes the same immutable
+     gates again and is then judged by a separate final Codex review,
+ 11. only after a fully passed review moves it to PENDING_REVIEW for Mission
+     Control, recording whether the model succeeded alone or Codex finalised.
 
 Every event stored on a job is something that actually happened. There is no
 simulated progress, no template fallback and no path on which the pipeline
@@ -54,11 +58,11 @@ from hermes_cap.registry.schema import (
 )
 from hermes_cap.registry.store import CapabilityStore
 
-MAX_REPAIRS = {"tests": 5, "benchmark": 3, "review": 1}   # model repairs per failing stage
+MAX_REPAIRS = {"tests": 5, "benchmark": 3}   # model repairs per failing stage
 MAX_REDESIGNS = 1             # times the model may revise its own design after a failure
 MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
 MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
-MAX_REVIEWS = 2              # Codex reviews per job (initial + one after repair)
+MAX_FINALIZE_ATTEMPTS = 2    # Codex finalisation attempts (second one gets the sandbox failure report)
 MIN_TESTS = 6
 CATEGORIES = ("normalfall", "grenzfall", "negativfall", "fehlerfall")
 
@@ -418,7 +422,8 @@ class Pipeline:
             "security_check": None, "benchmark": None, "demo": None,
             "verified": False, "rounds": 0, "test_revisions": [], "redesigns": 0,
             "last_failure": "", "spec_history": [],
-            "review": None, "manifest": None, "manifest_hash": None,
+            "review": None, "reviews": [], "model_result": None, "finalization": None,
+            "origin": None, "manifest": None, "manifest_hash": None,
             "artifacts": None,
             "approval": {"state": "keine", "verified": False, "detail":
                          "Noch nicht zur Freigabe vorgelegt."},
@@ -790,11 +795,10 @@ class Pipeline:
                        + ", ".join(failed) + "\nKennzahlen je Szenario (Daten sind dir nicht bekannt):\n"
                        + json.dumps(bench["szenarien"], ensure_ascii=False))
 
-    def _verify_loop(self, job, requirement, spec, code, tests, bench_source,
-                     extra_feedback: str = "") -> tuple:
+    def _verify_loop(self, job, requirement, spec, code, tests, bench_source) -> tuple:
         test_revisions = 0
-        feedback, stage = extra_feedback, "review" if extra_feedback else ""
-        repairs = {"tests": 0, "benchmark": 0, "review": 0}
+        feedback, stage = "", ""
+        repairs = {"tests": 0, "benchmark": 0}
         rnd = 0
         while True:
             rnd += 1
@@ -876,8 +880,7 @@ class Pipeline:
                                 problem or "Modell lieferte unveraenderten Code")
             feedback = ""
         job["verified"] = False
-        what = {"tests": "die unabhaengigen Tests", "benchmark": "der unabhaengige Abnahme-Benchmark",
-                "review": "die Befunde des Pruefers"}[stage]
+        what = {"tests": "die unabhaengigen Tests", "benchmark": "der unabhaengige Abnahme-Benchmark"}[stage]
         raise Failed(
             f"Auch nach {repairs[stage]} Korrekturversuchen des Modells sind {what} nicht bestanden. "
             "Die Faehigkeit wird nicht registriert und nicht vorgelegt.")
@@ -916,8 +919,12 @@ class Pipeline:
             "job_id": job["id"], "anforderung": job["description"], "modell": job["model"],
             "code_sha256": job["code_sha256"], "test_report": job["test_report"],
             "mutation_report": job["mutation_report"], "benchmark": job["benchmark"],
-            "review": job["review"],
+            "review": job["review"], "reviews": job.get("reviews"),
+            "herkunft": job.get("origin"), "modell_ergebnis": job.get("model_result"),
+            "codex_finalisierung": job.get("finalization"),
         }, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        if job.get("finalization"):
+            (target / "README.md").write_text(job["finalization"]["dokumentation_md"], encoding="utf-8")
         return target
 
     def _git_commit(self, job: dict, message: str) -> Optional[str]:
@@ -974,50 +981,156 @@ class Pipeline:
                     + " · Status DRAFT · Rechte: kein Netzwerk, keine Dateien, keine Prozesse")
         self._audit("registered", job, "draft", {"sha256": job["code_sha256"], "git": commit})
 
-    def _review(self, job: dict, requirement: str, spec: dict, bench_source) -> None:
-        for n in range(1, MAX_REVIEWS + 1):
-            self._check_killswitch()
-            self._stage(job, "Unabhaengige Pruefung durch Codex laeuft")
-            reports = {"test_report": job["test_report"], "mutation_report": job["mutation_report"],
-                       "benchmark": job["benchmark"], "security_check": job["security_check"],
-                       "probelauf": job["demo"], "test_revisionen": job["test_revisions"]}
-            review = self.reviewer.review(requirement, spec, job["code"], job["tests_source"], reports)
-            review["code_sha256"] = job["code_sha256"]
-            review["time"] = _now()
-            job["review"] = review
-            self._audit("codex_review", job, "passed" if review["passed"] else "not_passed",
-                        {"available": review["available"], "error": review["error"][:300]})
-            if not review["available"]:
-                self._write_artifacts(job)
-                self._event(job, "PRUEFUNG_FEHLT", "Unabhaengige Pruefung nicht verfuegbar", review["error"])
-                raise Blocked("Die unabhaengige Codex-Pruefung war nicht verfuegbar: "
-                              f"{review['error']}. Ohne unabhaengige Pruefung wird nichts an "
-                              "Mission Control uebergeben. Die Faehigkeit bleibt Entwurf.")
-            v = review["verdict"]
-            findings = "\n".join(f"[{b.get('schwere')}] {b.get('text')}" for b in v.get("befunde", []))
-            if review["passed"]:
-                self._event(job, "PRUEFUNG_BESTANDEN", "Unabhaengige Codex-Pruefung bestanden",
-                            v.get("begruendung", "") + ("\n" + findings if findings else ""))
-                break
-            self._event(job, "PRUEFUNG_NICHT_BESTANDEN", "Unabhaengige Codex-Pruefung nicht bestanden",
-                        v.get("begruendung", "") + ("\n" + findings if findings else "")
-                        + ("\nSicherheitsbedenken: " + "; ".join(v["sicherheitsbedenken"])
-                           if v.get("sicherheitsbedenken") else ""))
-            if n == MAX_REVIEWS:
-                self._write_artifacts(job)
-                self._finish(job, "review_failed",
-                             "Der unabhaengige Pruefer (Codex) hat die Faehigkeit nicht bestanden: "
-                             + v.get("begruendung", "") + " Sie bleibt Entwurf und wird Mission "
-                             "Control nicht vorgelegt.")
-                return
-            # one repair cycle driven by the reviewer's findings, then a new version
-            feedback = ("Befunde des unabhaengigen Pruefers (Codex):\n" + v.get("begruendung", "")
-                        + "\n" + findings)
-            code, tests = self._verify_loop(job, requirement, spec, job["code"], job["tests_source"],
-                                            bench_source, extra_feedback=feedback)
-            self._demo(job, spec, code)
-            self._version_and_register(job, spec, code, tests)
+    def _reports(self, job: dict) -> dict:
+        return {"test_report": job["test_report"], "mutation_report": job["mutation_report"],
+                "benchmark": job["benchmark"], "security_check": job["security_check"],
+                "probelauf": job["demo"], "test_revisionen": job["test_revisions"],
+                "codex_finalisierung": (
+                    {"aenderungen": job["finalization"]["aenderungen"],
+                     "hinweis": "Code und Tests wurden von einer anderen Codex-Sitzung ueberarbeitet; "
+                                "pruefe das Ergebnis unabhaengig davon.",
+                     "tests_vor_finalisierung": job["finalization"]["tests_vorher"]}
+                    if job.get("finalization") else None)}
 
+    def _codex_review(self, job: dict, requirement: str, spec: dict, label: str) -> dict:
+        """One independent review. Unavailable review -> Blocked (never counts as passed)."""
+        self._stage(job, f"{label} durch Codex laeuft")
+        review = self.reviewer.review(requirement, spec, job["code"], job["tests_source"],
+                                      self._reports(job))
+        review["code_sha256"] = job["code_sha256"]
+        review["time"] = _now()
+        review["label"] = label
+        job["review"] = review
+        job["reviews"].append(review)
+        self._audit("codex_review", job, "passed" if review["passed"] else "not_passed",
+                    {"label": label, "available": review["available"], "error": review["error"][:300]})
+        if not review["available"]:
+            self._write_artifacts(job)
+            self._event(job, "PRUEFUNG_FEHLT", f"{label} nicht verfuegbar", review["error"])
+            raise Blocked("Die unabhaengige Codex-Pruefung war nicht verfuegbar: "
+                          f"{review['error']}. Ohne unabhaengige Pruefung wird nichts an "
+                          "Mission Control uebergeben. Die Faehigkeit bleibt Entwurf.")
+        v = review["verdict"]
+        findings = "\n".join(f"[{b.get('schwere')}] {b.get('text')}" for b in v.get("befunde", []))
+        detail = (v.get("begruendung", "") + ("\n" + findings if findings else "")
+                  + ("\nSicherheitsbedenken: " + "; ".join(v["sicherheitsbedenken"])
+                     if v.get("sicherheitsbedenken") else ""))
+        self._event(job, "PRUEFUNG_BESTANDEN" if review["passed"] else "PRUEFUNG_NICHT_BESTANDEN",
+                    f"{label} " + ("bestanden" if review["passed"] else "nicht bestanden"), detail)
+        return review
+
+    def _review(self, job: dict, requirement: str, spec: dict, bench_source) -> None:
+        """
+        Review of the model's own result; if it does not pass and the findings are
+        fixable, a controlled Codex finalisation follows, then a separate final review.
+        """
+        review = self._codex_review(job, requirement, spec, "Unabhaengige Pruefung")
+        job["model_result"] = {
+            "modell": job["model"]["name"], "version": job["version"],
+            "code_sha256": job["code_sha256"], "tests_bestanden": job["test_report"].get("passed"),
+            "benchmark_bestanden": (job["benchmark"] or {}).get("passed") if job["benchmark"] else None,
+            "pruefung_bestanden": review["passed"],
+        }
+        if review["passed"]:
+            job["origin"] = "modell_eigenstaendig"
+            return self._submit(job)
+        v = review["verdict"]
+        if v.get("sicherheitsbedenken"):
+            self._write_artifacts(job)
+            return self._finish(job, "review_failed",
+                                "Der Pruefer hat Sicherheitsbedenken gemeldet: "
+                                + "; ".join(v["sicherheitsbedenken"]) + " Bei Sicherheitsbedenken "
+                                "findet keine Finalisierung statt. Die Faehigkeit bleibt Entwurf.")
+        if not self._finalize(job, requirement, spec, bench_source, v):
+            return
+        final = self._codex_review(job, requirement, spec, "Separate Abschlusspruefung")
+        if not final["passed"]:
+            self._write_artifacts(job)
+            return self._finish(job, "review_failed",
+                                "Auch nach der Codex-Finalisierung hat die separate Abschlusspruefung "
+                                "die Faehigkeit nicht bestanden: " + final["verdict"].get("begruendung", "")
+                                + " Sie bleibt Entwurf und wird Mission Control nicht vorgelegt.")
+        job["origin"] = "codex_finalisiert"
+        self._submit(job)
+
+    def _finalize(self, job: dict, requirement: str, spec: dict, bench_source, verdict: dict) -> bool:
+        """
+        Codex corrects code, extends tests and writes documentation (text only, in
+        its capsule). The pipeline then applies the SAME immutable gates as for
+        model code: static security check, test validity + mutation check, all
+        sandbox tests, the acceptance benchmark. Returns True when a finalised
+        version is registered; otherwise the job has been finished as review_failed.
+        """
+        tests_before, code_before = job["tests_source"], job["code"]
+        bench_before = job["benchmark"]
+        n_before = len(read_test_categories(tests_before)[0])
+        feedback, problem = "", ""
+        for attempt in range(1, MAX_FINALIZE_ATTEMPTS + 1):
+            self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
+            fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
+                                         self._reports(job), feedback)
+            self._audit("codex_finalize", job, "answer" if fin["available"] else "unavailable",
+                        {"attempt": attempt, "error": fin["error"][:300]})
+            if not fin["available"]:
+                problem = f"Codex-Finalisierung nicht verfuegbar: {fin['error']}"
+                self._event(job, "FINALISIERUNG_FEHLT", "Codex-Finalisierung nicht verfuegbar", fin["error"])
+                break
+            r = fin["result"]
+            if r["nicht_behebbar"]:
+                problem = "Codex haelt die Befunde fuer nicht behebbar: " + r["begruendung"]
+                self._event(job, "NICHT_BEHEBBAR", "Codex: Befunde nicht behebbar", r["begruendung"])
+                break
+            code, tests = r["capability_py"].rstrip() + "\n", r["tests_py"].rstrip() + "\n"
+            chk = check_code(code)
+            tchk = check_code(tests, require_run=False)
+            if not chk.ok or not tchk.ok:
+                feedback = ("Statische Sicherheitspruefung nicht bestanden: "
+                            + "; ".join((chk.violations + tchk.violations)[:8]))
+            elif self._tests_problem(tests):
+                feedback = "Testdatei unzulaessig: " + self._tests_problem(tests)
+            elif len(read_test_categories(tests)[0]) < n_before:
+                feedback = f"Testanzahl gesunken (vorher {n_before})."
+            else:
+                ok, mutation, feedback = self._mutation_check(job, tests)
+                if ok:
+                    ok, report, feedback = self._run_tests(job, code, tests)
+                    if ok and bench_source:
+                        ok, feedback = self._run_benchmark(job, code, bench_source)
+                    if ok:
+                        job["test_report"], job["mutation_report"] = report, mutation
+                        job["tests_source"] = tests
+                        job["rounds"] += 1
+                        job["finalization"] = {
+                            "durch": "Codex", "versuche": attempt, "duration_s": fin["duration_s"],
+                            "aenderungen": r["aenderungen"], "begruendung": r["begruendung"],
+                            "dokumentation_md": r["dokumentation_md"],
+                            "eingabeformat": r["eingabeformat"], "ausgabeformat": r["ausgabeformat"],
+                            "tests_vorher": tests_before, "code_vorher_sha256": _sha256(code_before),
+                            "tests_anzahl_vorher": n_before,
+                            "tests_anzahl_nachher": len(report["tests"]),
+                        }
+                        self._set_code(job, code, "Codex-Finalisierung: " + "; ".join(r["aenderungen"])[:400])
+                        self._event(job, "FINALISIERT", "Codex-Finalisierung besteht alle Sandbox-Tests"
+                                    + (" und den Abnahme-Benchmark" if bench_source else ""),
+                                    f"{report['passed']} von {len(report['tests'])} Tests "
+                                    f"(vorher {n_before}) · Aenderungen:\n- " + "\n- ".join(r["aenderungen"]))
+                        self._demo(job, spec, code)
+                        self._version_and_register(job, spec, code, tests)
+                        return True
+            problem = f"Codex-Finalisierung besteht die unveraenderlichen Pruefungen nicht: {feedback}"
+            self._event(job, "FINALISIERUNG_ABGELEHNT",
+                        f"Codex-Finalisierung abgelehnt (Versuch {attempt})", feedback[:1500])
+        # restore the model's own verified state; nothing of a rejected finalisation is kept
+        job["tests_source"] = tests_before
+        job["benchmark"] = bench_before
+        self._write_artifacts(job)
+        self._finish(job, "review_failed",
+                     "Die Pruefung des Modellergebnisses wurde nicht bestanden und die Finalisierung "
+                     f"gelang nicht. {problem} Die Faehigkeit bleibt Entwurf und wird Mission Control "
+                     "nicht vorgelegt.")
+        return False
+
+    def _submit(self, job: dict) -> None:
         self._stage(job, "Vorlage an Mission Control")
         self._write_artifacts(job)
         self._git_commit(job, f"{job['cap_id']}@{job['version']} Pruefbericht (Auftrag {job['id']})")
@@ -1026,11 +1139,29 @@ class Pipeline:
         shadow, _ = is_shadow_mode_enabled()
         job["approval"] = {"state": "wartet", "verified": False, "detail":
                            "Wartet auf Ed25519-Signatur von Mission Control."}
+        how = ("vom Modell eigenstaendig entwickelt" if job["origin"] == "modell_eigenstaendig"
+               else "vom Modell entwickelt und durch Codex finalisiert")
         self._finish(job, "awaiting_approval",
-                     "Entwicklung, Sandbox-Tests und unabhaengige Pruefung abgeschlossen. "
+                     f"Entwicklung, Sandbox-Tests und unabhaengige Pruefung abgeschlossen ({how}). "
                      "Status PENDING_REVIEW. Nur Mission Control kann freigeben."
                      + (" Shadow-Modus aktiv: auch nach Freigabe keine produktive Ausfuehrung."
                         if shadow else ""))
+
+    def statistics(self) -> dict:
+        """Separate record: developed by the model alone vs. only through Codex finalisation."""
+        out = {"modell_eigenstaendig": [], "codex_finalisiert": [], "nicht_erfolgreich": 0,
+               "blockiert_oder_abgedeckt": 0, "in_arbeit": 0}
+        for j in self.jobs.list():
+            if j["status"] in ("awaiting_approval", "approved") and j.get("origin") in out:
+                out[j["origin"]].append({"job": j["id"], "cap_id": j["cap_id"], "version": j["version"],
+                                         "modell": j["model"]["name"]})
+            elif j["status"] in ("failed", "review_failed"):
+                out["nicht_erfolgreich"] += 1
+            elif j["status"] in ("blocked", "covered"):
+                out["blockiert_oder_abgedeckt"] += 1
+            else:
+                out["in_arbeit"] += 1
+        return out
 
     # ── demo and approval (called from the HTTP layer) ───────────────────────
 

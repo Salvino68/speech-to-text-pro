@@ -5,6 +5,7 @@ The model is replaced by a scripted fake ONLY here, to exercise the control
 flow deterministically. Sandbox runs are real bwrap runs (skipped without bwrap).
 """
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -86,13 +87,18 @@ class FakeLLM(LLMClient):
 
 
 class FakeReviewer:
-    def __init__(self, verdicts=("bestanden",), available=True):
+    """verdicts: one entry per review() call. finalize_results: one entry per finalize() call."""
+
+    def __init__(self, verdicts=("bestanden",), available=True, finalize_results=(), security=()):
         self.verdicts, self._available, self.n = list(verdicts), available, 0
+        self.finalize_results, self.fn, self.security = list(finalize_results), 0, list(security)
+        self.review_inputs, self.finalize_inputs = [], []
 
     def available(self):
         return self._available
 
     def review(self, requirement, spec, code, tests, reports):
+        self.review_inputs.append({"code": code, "tests": tests, "reports": reports})
         if not self._available:
             return {"available": False, "passed": False, "verdict": None,
                     "error": "Codex fehlt", "reviewer": "fake", "duration_s": 0}
@@ -101,9 +107,28 @@ class FakeReviewer:
         return {"available": True, "passed": v == "bestanden", "error": "", "reviewer": "fake",
                 "duration_s": 0, "verdict": {
                     "urteil": v, "erfuellt_anforderung": v == "bestanden",
-                    "tests_aussagekraeftig": True, "sicherheitsbedenken": [],
+                    "tests_aussagekraeftig": True, "sicherheitsbedenken": self.security,
                     "befunde": [] if v == "bestanden" else [{"schwere": "hoch", "text": "falsch"}],
                     "begruendung": "ok" if v == "bestanden" else "Logikfehler"}}
+
+    def finalize(self, requirement, spec, code, tests, verdict, reports, feedback=""):
+        self.finalize_inputs.append({"code": code, "tests": tests, "feedback": feedback})
+        if self.fn >= len(self.finalize_results):
+            return {"available": False, "result": None, "error": "kein Skript", "duration_s": 0}
+        r = self.finalize_results[self.fn]
+        self.fn += 1
+        return {"available": True, "error": "", "duration_s": 0, "result": {
+            "nicht_behebbar": False, "begruendung": "behoben", "dokumentation_md": "# Doku",
+            "eingabeformat": "Freitext", "ausgabeformat": "word_count", "aenderungen": ["Fehler behoben"],
+            **r}}
+
+
+FIXED = GOOD + "\n# von Codex ueberarbeitet\n"
+MORE_TESTS = TESTS.replace('"test_g": "fehlerfall"}', '"test_g": "fehlerfall", "test_h": "fehlerfall"}') + '''
+def test_h(run):
+    "nur Leerzeichen ist leere Eingabe"
+    assert "error" in run("   ", {})
+'''
 
 
 def make(tmp_path, script, reviewer=None, available=True):
@@ -241,12 +266,102 @@ def test_review_unavailable_means_no_submission(tmp_path):
 
 
 @needs_bwrap
-def test_failed_review_means_no_submission(tmp_path):
-    script = {**HAPPY, "reparatur": ["SCHULD: code\nGRUND: y\n" + block(GOOD + "\n# v2\n")]}
-    p = make(tmp_path, script, reviewer=FakeReviewer(verdicts=("nicht_bestanden", "nicht_bestanden")))
+def test_model_alone_success_is_recorded_as_such(tmp_path):
+    p = make(tmp_path, HAPPY)
     job = run(p)
-    assert job["status"] == "review_failed"
+    assert job["origin"] == "modell_eigenstaendig" and job["finalization"] is None
+    assert job["model_result"]["pruefung_bestanden"] is True
+    st = p.statistics()
+    assert len(st["modell_eigenstaendig"]) == 1 and st["codex_finalisiert"] == []
+
+
+@needs_bwrap
+def test_codex_finalisation_passes_all_gates_then_separate_review(tmp_path):
+    rv = FakeReviewer(verdicts=("nicht_bestanden", "bestanden"),
+                      finalize_results=[{"capability_py": FIXED, "tests_py": MORE_TESTS}])
+    p = make(tmp_path, HAPPY, reviewer=rv)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert job["origin"] == "codex_finalisiert" and job["version"] == "0.2.0"
+    assert job["model_result"]["pruefung_bestanden"] is False          # model alone did not pass
+    assert job["code"] == FIXED and len(job["test_report"]["tests"]) == 8
+    assert job["finalization"]["tests_anzahl_vorher"] == 7 and len(job["reviews"]) == 2
+    assert rv.review_inputs[1]["code"] == FIXED                         # final review sees final code
+    assert rv.review_inputs[1]["reports"]["codex_finalisierung"]["aenderungen"] == ["Fehler behoben"]
+    assert p.store.get("text.word_count", "0.1.0").status == CapabilityStatus.DRAFT
+    cap = p.store.get("text.word_count", "0.2.0")
+    assert cap.status == CapabilityStatus.PENDING_REVIEW and cap.approval is None
+    assert cap.implementation.code_sha256 == job["code_sha256"]
+    assert (Path(job["artifacts"]["path"]) / "README.md").read_text() == "# Doku"
+    st = p.statistics()
+    assert len(st["codex_finalisiert"]) == 1 and st["modell_eigenstaendig"] == []
+
+
+@needs_bwrap
+def test_codex_finalisation_is_held_to_the_same_immutable_gates(tmp_path):
+    evil = "import os\ndef run(input_text, params):\n    return {'word_count': 1}\n"
+    rv = FakeReviewer(verdicts=("nicht_bestanden",), finalize_results=[
+        {"capability_py": evil, "tests_py": MORE_TESTS},        # forbidden import
+        {"capability_py": BUGGY, "tests_py": MORE_TESTS},       # fails the sandbox tests
+    ])
+    p = make(tmp_path, HAPPY, reviewer=rv)
+    job = run(p)
+    assert job["status"] == "review_failed" and job["origin"] is None
+    assert sum(e["type"] == "FINALISIERUNG_ABGELEHNT" for e in job["events"]) == 2
+    assert "Sicherheitspruefung" in rv.finalize_inputs[1]["feedback"]   # second attempt got the report
+    assert job["code"] == GOOD and job["finalization"] is None          # model state kept, nothing of Codex
     assert all(c.status == CapabilityStatus.DRAFT for c in p.store.list_all())
+
+
+@needs_bwrap
+@pytest.mark.parametrize("fin", [
+    {"capability_py": FIXED, "tests_py": VACUOUS},                              # weakened tests
+    {"capability_py": FIXED, "tests_py": TESTS.replace("def test_f", "def _x")}, # fewer tests
+])
+def test_codex_cannot_weaken_or_drop_tests(tmp_path, fin):
+    rv = FakeReviewer(verdicts=("nicht_bestanden",), finalize_results=[fin, fin])
+    job = run(make(tmp_path, HAPPY, reviewer=rv))
+    assert job["status"] == "review_failed" and job["tests_source"].strip() == TESTS.strip()
+
+
+@needs_bwrap
+def test_failed_final_review_means_no_submission(tmp_path):
+    rv = FakeReviewer(verdicts=("nicht_bestanden", "nicht_bestanden"),
+                      finalize_results=[{"capability_py": FIXED, "tests_py": MORE_TESTS}])
+    p = make(tmp_path, HAPPY, reviewer=rv)
+    job = run(p)
+    assert job["status"] == "review_failed" and job["origin"] is None
+    assert all(c.status == CapabilityStatus.DRAFT for c in p.store.list_all())
+    assert p.approve(job["id"], "2026-01-01T00:00:00Z", "ab" * 64)[0] == 409
+
+
+@needs_bwrap
+def test_security_concerns_are_never_finalised(tmp_path):
+    rv = FakeReviewer(verdicts=("nicht_bestanden",), security=["liest Umgebungsvariablen"],
+                      finalize_results=[{"capability_py": FIXED, "tests_py": MORE_TESTS}])
+    job = run(make(tmp_path, HAPPY, reviewer=rv))
+    assert job["status"] == "review_failed" and rv.finalize_inputs == []
+
+
+@needs_bwrap
+def test_codex_declaring_unfixable_ends_without_submission(tmp_path):
+    rv = FakeReviewer(verdicts=("nicht_bestanden",), finalize_results=[
+        {"nicht_behebbar": True, "begruendung": "Anforderung widerspruechlich",
+         "capability_py": "", "tests_py": ""}])
+    job = run(make(tmp_path, HAPPY, reviewer=rv))
+    assert job["status"] == "review_failed" and "nicht behebbar" in job["status_reason"]
+
+
+def test_codex_capsule_exposes_no_host_data_or_keys():
+    from hermes_cap.autonomy.codex_review import CodexReviewer
+    cmd = CodexReviewer(binary="/usr/bin/true")._command("/tmp/x", "schema.json", "antwort.json")
+    home = str(Path.home())
+    binds = [cmd[i + 1] for i, a in enumerate(cmd) if a in ("--bind", "--ro-bind", "--ro-bind-try")]
+    assert ("--tmpfs", home) in list(zip(cmd, cmd[1:]))             # home is an empty tmpfs
+    allowed_home = {os.path.join(home, ".codex"), "/usr/bin/true"}
+    assert all(not b.startswith(home) or b in allowed_home for b in binds)
+    assert not any("data" in b or "HERMES" in b or "AI_Pipeline" in b for b in binds)
+    assert "--sandbox" in cmd and cmd[cmd.index("--sandbox") + 1] == "read-only"
 
 
 @needs_bwrap
