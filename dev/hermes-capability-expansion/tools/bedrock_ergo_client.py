@@ -31,6 +31,8 @@ ENDPOINT = f"https://bedrock-runtime.{REGION}.amazonaws.com/openai/v1/chat/compl
 MODEL_IDS = ("eu.amazon.ergo-1.0", "global.amazon.ergo-1.0", "amazon.ergo-1.0")
 NAME = "bedrock:ergo-1.0"
 RETRY_STATUS = (429, 500, 502, 503, 529)
+REASONING_HEADROOM = 24000       # zusaetzliche Token fuers Nachdenken (zaehlen bei Bedrock zum Antwortlimit)
+MAX_OUTPUT_TOKENS = 60000
 
 
 def _key() -> str:
@@ -69,6 +71,7 @@ class BedrockErgoClient(LLMClient):
 
     def __init__(self):                      # kein Koordinator, keine lokale Modellverwaltung
         self._model_id = os.environ.get("HERMES_ERGO_MODEL_ID") or None
+        self._effort_ok = True
 
     def _post(self, body: dict, timeout: float) -> dict:
         key = _key()
@@ -116,10 +119,24 @@ class BedrockErgoClient(LLMClient):
              temperature=0.2, max_tokens=8000):
         # Ergo nimmt als Temperatur nur seinen festen Wert 1 an (HTTP 400 bei jedem anderen Wert): der Parameter
         # wird deshalb nicht gesendet. Das ist ein Unterschied zu den anderen Modellen des Vergleichs (0,2).
-        body = {"model": self._resolve(), "max_tokens": int(max_tokens),
+        # Ergo denkt vor der Antwort nach, und diese Denk-Token zaehlen bei Bedrock zum Antwortlimit. Ohne
+        # Zuschlag ist das Budget der Pipeline verbraucht, bevor die eigentliche Antwort beginnt (so geschehen:
+        # 16000 von 16000 Token ohne eine Zeile Code). Der Adapter gibt deshalb Raum fuers Nachdenken dazu; die
+        # Antwort selbst bleibt am Budget der Pipeline gemessen (abgeschnitten = weiterhin technisches Limit).
+        budget = min(int(max_tokens) + REASONING_HEADROOM, MAX_OUTPUT_TOKENS)
+        body = {"model": self._resolve(), "max_tokens": budget,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if not think and self._effort_ok:
+            body["reasoning_effort"] = "low"      # die Pipeline bittet bei Wiederholungen um weniger Nachdenken
         started = time.monotonic()
-        resp = self._post(body, min(float(frist_s), 900.0))
+        try:
+            resp = self._post(body, min(float(frist_s), 900.0))
+        except LLMUnavailable as exc:
+            if "reasoning_effort" not in body or "HTTP 400" not in str(exc):
+                raise
+            self._effort_ok = False               # der Endpunkt kennt den Parameter nicht: ohne ihn wiederholen
+            body.pop("reasoning_effort")
+            resp = self._post(body, min(float(frist_s), 900.0))
         choice = (resp.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         text = (msg.get("content") or "").strip()

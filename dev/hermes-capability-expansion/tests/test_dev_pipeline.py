@@ -924,6 +924,9 @@ def test_bedrock_dev_adapter_never_leaks_the_key_and_uses_fixed_region(tmp_path,
     assert all(u.startswith("https://bedrock-runtime.eu-north-1.amazonaws.com/") for u, _, _ in seen)
     assert all(a == "Bearer " + secret for _, a, _ in seen)
     assert all("temperature" not in b for _, _, b in seen)      # Ergo lehnt jede Temperatur ausser 1 ab
+    assert seen[-1][2]["max_tokens"] == 8000 + bc.REASONING_HEADROOM      # Raum fuers Nachdenken kommt dazu
+    c.chat("sys", "frage", purpose="code", think=False, max_tokens=16000)
+    assert seen[-1][2]["reasoning_effort"] == "low" and seen[-1][2]["max_tokens"] == 16000 + bc.REASONING_HEADROOM
     assert secret not in json.dumps(st) and secret not in json.dumps(res.evidence())
     # Fehlertexte: der Schluessel wird ersetzt, auch wenn der Dienst ihn zurueckspiegelt
     monkeypatch.setattr(bc, "MODEL_IDS", ("eu.amazon.ergo-1.0",))
