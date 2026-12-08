@@ -126,6 +126,12 @@ class BedrockErgoClient(LLMClient):
         budget = min(int(max_tokens) + REASONING_HEADROOM, MAX_OUTPUT_TOKENS)
         body = {"model": self._resolve(), "max_tokens": budget,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        if not think:
+            # Wiederholung nach abgeschnittener Antwort (so geschehen: dreimal 40000 Token Nachdenken ohne Code):
+            # volles Budget, und die ausdrueckliche Bitte, nach kurzem Nachdenken sofort zu antworten.
+            body["max_tokens"] = MAX_OUTPUT_TOKENS
+            body["messages"][0]["content"] = system + ("\n\nWICHTIG: Denke nur kurz nach und gib dann sofort die "
+                                                       "vollstaendige Antwort im verlangten Format aus.")
         if not think and self._effort_ok:
             body["reasoning_effort"] = "low"      # die Pipeline bittet bei Wiederholungen um weniger Nachdenken
         started = time.monotonic()
