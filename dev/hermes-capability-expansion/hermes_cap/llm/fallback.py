@@ -18,15 +18,22 @@ import time
 
 from hermes_cap.llm.client import LLMClient, LLMUnavailable
 
+# Eindeutige Kennzeichen eines ausgeschoepften Kontingents: der HTTP-Status 429 am Anfang der Meldung des
+# Adapters oder eine der festen Wendungen. Ein blosses Vorkommen von "quota" o. ae. genuegt NICHT
+# (z. B. "invalid quota parameter" ist ein Anfragefehler und darf keinen Modellwechsel ausloesen).
 _KONTINGENT = re.compile(
-    r"\b429\b|quota|kontingent|usage limit|rate.?limit|too many requests|throttl|nutzungslimit"
-    r"|limit (reached|exceeded)|insufficient (credit|balance|quota)|weekly limit|session limit", re.I)
+    r"^(HTTP 429\b|Nutzungslimit erreicht|Kontingent ausgeschoepft)"
+    r"|\b(usage limit reached|quota exceeded|rate limit exceeded|too many requests|weekly limit reached)\b", re.I)
 SPERRFRIST_S = 1800        # so lange gilt ein Modell nach einer Kontingentmeldung als erschoepft
 MAX_WECHSEL = 6            # Obergrenze je Client - Schutz vor unkontrolliertem Pendeln
 
 
-def kontingent_erschoepft(error: str) -> bool:
-    return bool(_KONTINGENT.search(error or ""))
+def kontingent_erschoepft(error) -> bool:
+    """Adapter koennen die Ausnahme ausdruecklich kennzeichnen (Attribut kontingent); sonst gilt das Muster."""
+    flag = getattr(error, "kontingent", None)
+    if isinstance(flag, bool):
+        return flag
+    return bool(_KONTINGENT.search(str(error or "").strip()))
 
 
 class FallbackClient(LLMClient):
@@ -53,23 +60,33 @@ class FallbackClient(LLMClient):
         st["ersatzmodelle"] = [n for n, _ in self.clients[1:]]
         return st
 
-    def chat(self, system, user, *, purpose, **kw):
-        grund = ""
-        vorher = None
-        for name, client in self._verfuegbar():
+    def _naechstes(self, versucht: set, vorher, grund: str, purpose: str):
+        """Auswahl und Protokoll unter EINEM Schloss: beruecksichtigt Sperren, die parallele Anfragen eben setzten."""
+        with self._lock:
             if vorher is not None:
-                with self._lock:
+                self._gesperrt_bis[vorher] = self._clock() + SPERRFRIST_S
+            now = self._clock()
+            for name, client in self.clients:
+                if name in versucht or self._gesperrt_bis.get(name, 0) > now:
+                    continue
+                if vorher is not None:
                     if len(self.wechsel) >= MAX_WECHSEL:
                         raise LLMUnavailable(f"Obergrenze von {MAX_WECHSEL} Modellwechseln erreicht - {grund}")
                     self.wechsel.append({"von": vorher, "nach": name, "grund": grund[:300], "zweck": purpose})
+                return name, client
+        return None, None
+
+    def chat(self, system, user, *, purpose, **kw):
+        grund, vorher, versucht = "", None, set()
+        while True:                         # endet sicher: jedes Modell wird je Anfrage hoechstens einmal versucht
+            name, client = self._naechstes(versucht, vorher, grund, purpose)
+            if client is None:
+                raise LLMUnavailable("Kontingent aller qualifizierten Modelle ausgeschoepft"
+                                     + (f" - zuletzt: {grund}" if grund else ""))
+            versucht.add(name)
             try:
                 return client.chat(system, user, purpose=purpose, **kw)
             except LLMUnavailable as exc:
-                grund = str(exc)
-                if not kontingent_erschoepft(grund):
+                if not kontingent_erschoepft(exc):
                     raise                   # kein Kontingentfall: Fehler sichtbar lassen
-                with self._lock:
-                    self._gesperrt_bis[name] = self._clock() + SPERRFRIST_S
-                vorher = name
-        raise LLMUnavailable("Kontingent aller qualifizierten Modelle ausgeschoepft"
-                             + (f" - zuletzt: {grund}" if grund else ""))
+                grund, vorher = str(exc), name

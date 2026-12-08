@@ -101,6 +101,10 @@ class Blocked(Exception):
     """The job cannot be worked on (policy, missing model/sandbox, infeasible)."""
 
 
+class ModelUnavailable(Blocked):
+    """Das Entwicklermodell ist nicht erreichbar (kein Kill Switch, keine Sicherheitsregel)."""
+
+
 class _Covered(Blocked):
     """An existing capability already fulfils the requirement."""
 
@@ -462,15 +466,17 @@ class Pipeline:
 
     def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
         self._check_killswitch()
-        if len(job["model"]["calls"]) >= MAX_MODEL_CALLS:      # Schutz vor unkontrollierten Wiederholungen
-            raise Failed(f"Obergrenze von {MAX_MODEL_CALLS} Modellaufrufen je Auftrag erreicht - Abbruch.")
+        with self._job_lock:       # Anfrage wird VOR dem Aufruf reserviert und zaehlt auch, wenn sie scheitert
+            if job["model"].get("anfragen", 0) >= MAX_MODEL_CALLS:
+                raise Failed(f"Obergrenze von {MAX_MODEL_CALLS} Modellanfragen je Auftrag erreicht - Abbruch.")
+            job["model"]["anfragen"] = job["model"].get("anfragen", 0) + 1
         self._stage(job, f"Modell arbeitet: {title}")
         started = time.monotonic()
         try:
             res = self.llm.chat(system, user, purpose=purpose, **kw)
         except LLMUnavailable as exc:
             self._zeit(job, "modell_wartezeit_s", time.monotonic() - started)
-            raise Blocked(f"KI-Modell nicht verfuegbar: {exc}") from exc
+            raise ModelUnavailable(f"KI-Modell nicht verfuegbar: {exc}") from exc
         wall = time.monotonic() - started
         # Rechenzeit meldet das Modell selbst; der Rest der Wanduhrzeit ist Warten (Einreihen, Vorrang fuer JARVIS, Laden).
         self._zeit(job, "modell_rechenzeit_s", min(wall, res.duration_s or 0))
@@ -541,25 +547,29 @@ class Pipeline:
         with self._job_lock:               # jeder Auftrag wird genau einmal ausgefuehrt
             if job is None or job["status"] != "queued" or job_id in self._gestartet:
                 return job
+            try:                           # exklusive Uebernahme im gemeinsamen Auftragsspeicher: gilt auch
+                os.close(os.open(self.jobs.dir / f"{job_id}.uebernommen",   # fuer andere Instanzen und Prozesse
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            except FileExistsError:
+                return job
             self._gestartet.add(job_id)
         waited = time.monotonic()
         with self._slots:
             self._zeit(job, "warteschlange_s", time.monotonic() - waited)
             job["status"] = "running"
             self._event(job, "START", "Auftrag angenommen", job["description"])
-            bereit, fehlend = self.freigabe_bereit()
-            job["freigabe_voraussetzungen"] = {"bereit": bereit, "fehlend": fehlend, "zeit": _now()}
-            if not bereit:
-                self._event(job, "FREIGABEVORAUSSETZUNG_FEHLT",
-                            "Freigabevoraussetzungen unvollstaendig (vor Entwicklungsbeginn erkannt)",
-                            "; ".join(fehlend) + ". Das Ergebnis koennte Mission Control vorgelegt, "
-                            "aber so nicht freigegeben werden.")
-                if os.environ.get("HERMES_CAP_FREIGABE_VORAB", "") == "streng":
-                    self._finish(job, "blocked", "Freigabevoraussetzungen fehlen - Auftrag nicht begonnen "
-                                 "(HERMES_CAP_FREIGABE_VORAB=streng): " + "; ".join(fehlend))
-                    return job
             self._audit("job_started", job, "started", {"description": job["description"][:500]})
             try:
+                bereit, fehlend = self.freigabe_bereit()
+                job["freigabe_voraussetzungen"] = {"bereit": bereit, "fehlend": fehlend, "zeit": _now()}
+                if not bereit:
+                    self._event(job, "FREIGABEVORAUSSETZUNG_FEHLT",
+                                "Freigabevoraussetzungen unvollstaendig (vor Entwicklungsbeginn erkannt)",
+                                "; ".join(fehlend) + ". Das Ergebnis koennte Mission Control vorgelegt, "
+                                "aber so nicht freigegeben werden.")
+                    if os.environ.get("HERMES_CAP_FREIGABE_VORAB", "") == "streng":
+                        raise Blocked("Freigabevoraussetzungen fehlen - Auftrag nicht begonnen "
+                                      "(HERMES_CAP_FREIGABE_VORAB=streng): " + "; ".join(fehlend))
                 self._develop(job)
             except _Covered as exc:
                 self._finish(job, "covered", str(exc))
@@ -1332,8 +1342,9 @@ class Pipeline:
         try:
             res = self._ask(job, "befundkorrektur", "Pruefbefunde beheben und Tests ergaenzen", _SYS_BEFUND,
                             user, max_tokens=32000, think=True)
-        except Blocked as exc:
-            out["error"] = str(exc)
+        except ModelUnavailable as exc:    # NUR Nichterreichbarkeit des Modells erlaubt den Ersatzweg (Codex);
+            out["error"] = str(exc)        # Kill Switch und jede andere Blockierung brechen den Auftrag ab
+            out["modell_fehlt"] = True
             return out
         out["duration_s"] = round(res.duration_s or 0, 1)
         blocks = re.findall(r"```(?:python|py)[ \t]*\n(.*?)```", res.text, re.S)
@@ -1371,6 +1382,8 @@ class Pipeline:
                     feedback = problem = fin["error"]
                     self._event(job, "MODELLKORREKTUR_ABGELEHNT",
                                 f"Modellkorrektur abgelehnt (Versuch {attempt})", problem)
+                    if fin.get("modell_fehlt"):
+                        break              # nicht erreichbar: kein weiterer Versuch
                     continue
                 r = fin["result"]
             else:

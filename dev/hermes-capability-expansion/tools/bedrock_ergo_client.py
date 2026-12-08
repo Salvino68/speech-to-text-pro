@@ -31,8 +31,8 @@ ENDPOINT = f"https://bedrock-runtime.{REGION}.amazonaws.com/openai/v1/chat/compl
 MODEL_IDS = ("eu.amazon.ergo-1.0", "global.amazon.ergo-1.0", "amazon.ergo-1.0")
 NAME = "bedrock:ergo-1.0"
 RETRY_STATUS = (429, 500, 502, 503, 529)
-REASONING_HEADROOM = 24000       # zusaetzliche Token fuers Nachdenken (zaehlen bei Bedrock zum Antwortlimit)
-MAX_OUTPUT_TOKENS = 60000
+REASONING_HEADROOM = 150000      # zusaetzliche Token fuers Nachdenken (zaehlen bei Bedrock zum Antwortlimit)
+MAX_OUTPUT_TOKENS = 200000       # Modellgrenze laut Endpunkt: 1.048.568; hier bewusst begrenzt (Kosten, Frist)
 
 
 def _key() -> str:

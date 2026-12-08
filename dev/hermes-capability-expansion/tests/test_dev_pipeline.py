@@ -1061,7 +1061,7 @@ def test_other_errors_are_not_hidden_by_a_model_switch_and_switches_are_bounded(
     with pytest.raises(LLMUnavailable, match="400"):
         fb.chat("s", "u", purpose="analyse")
     assert ersatz.calls == [] and fb.wechsel == []
-    alle = fallback.FallbackClient([("a", _Quota("quota exceeded")), ("b", _Quota("rate limit"))])
+    alle = fallback.FallbackClient([("a", _Quota("quota exceeded")), ("b", _Quota("HTTP 429: rate limit exceeded"))])
     with pytest.raises(LLMUnavailable, match="aller qualifizierten Modelle"):
         alle.chat("s", "u", purpose="analyse")
     assert alle.status()["available"] is False           # beide gesperrt: kein Pendeln, kein Dauerversuch
@@ -1095,3 +1095,33 @@ def test_correction_job_lets_the_developer_model_fix_findings_of_an_existing_cap
     assert "OverflowError" in p.llm.calls[0][1]                       # Befund ging an das Entwicklermodell
     assert len(rv.review_inputs) >= 1 and rv.finalize_inputs == []    # Codex prueft nur, korrigiert nicht
     assert p.store.get("text.word_count", "0.1.0").implementation.code_sha256 != job["code_sha256"]
+
+
+@needs_bwrap
+def test_review_findings_of_the_change_itself(tmp_path, monkeypatch):
+    from hermes_cap.llm import fallback
+    # Anfragefehler mit dem Wort "quota" ist KEIN Kontingentfall
+    assert not fallback.kontingent_erschoepft("HTTP 400: invalid quota parameter")
+    assert fallback.kontingent_erschoepft("HTTP 429: Too many requests")
+    # zweite Instanz auf demselben Auftragsspeicher fuehrt denselben Auftrag nicht noch einmal aus
+    p = make(tmp_path, HAPPY)
+    job = p.new_job("Woerter zaehlen")
+    (p.jobs.dir / f"{job['id']}.uebernommen").write_text("")
+    assert p.run(job["id"])["status"] == "queued" and p.llm.calls == []
+    # Fehler in der Vorabpruefung setzt den Auftrag nicht fest
+    p2 = make(tmp_path / "b", HAPPY)
+    monkeypatch.setattr(p2, "freigabe_bereit", lambda: (_ for _ in ()).throw(RuntimeError("kaputt")))
+    assert run(p2)["status"] == "failed"
+    # Kill Switch waehrend der Modellkorrektur bricht ab und faellt NICHT auf Codex zurueck
+    rv = FakeReviewer(verdicts=("nicht_bestanden", "bestanden"),
+                      finalize_results=[{"capability_py": FIXED, "tests_py": MORE_TESTS}])
+    p3 = make(tmp_path / "c", HAPPY, reviewer=rv)
+    orig = p3._ask
+
+    def ask(job, purpose, *a, **k):
+        if purpose == "befundkorrektur":
+            raise pipeline_module.Blocked("Kill Switch aktiv: Test")
+        return orig(job, purpose, *a, **k)
+    monkeypatch.setattr(p3, "_ask", ask)
+    job3 = run(p3)
+    assert job3["status"] == "blocked" and rv.finalize_inputs == []
