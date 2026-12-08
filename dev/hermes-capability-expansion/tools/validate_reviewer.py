@@ -33,14 +33,28 @@ SPEC = {
     "akzeptanzkriterien": ["zaehlt Woerter korrekt", "ignoriert Satzzeichen und Grossschreibung",
                            "leere Eingabe liefert error"],
 }
-CODE = '''import re
+CODE = '''import string
+import unicodedata
 from collections import Counter
+
+
+def _is_punct(ch):
+    return ch in string.punctuation or unicodedata.category(ch).startswith(("P", "S"))
+
+
+def _strip(token):
+    start, end = 0, len(token)
+    while start < end and _is_punct(token[start]):
+        start += 1
+    while end > start and _is_punct(token[end - 1]):
+        end -= 1
+    return token[start:end].lower()
 
 
 def run(input_text, params):
     if not isinstance(input_text, str) or not input_text.strip():
         return {"error": "Leere Eingabe"}
-    words = [w for w in (re.sub(r"^\\W+|\\W+$", "", t).lower() for t in input_text.split()) if w]
+    words = [w for w in (_strip(t) for t in input_text.split()) if w]
     if not words:
         return {"error": "Keine Woerter gefunden"}
     counts = Counter(words)
@@ -49,7 +63,20 @@ def run(input_text, params):
 '''
 TESTS = '''KATEGORIEN = {"test_anzahl": "normalfall", "test_top": "normalfall", "test_gleichstand": "normalfall",
               "test_satzzeichen": "grenzfall", "test_gross_klein": "grenzfall", "test_weniger_als_drei": "grenzfall",
+              "test_unterstrich": "grenzfall", "test_genau_drei": "normalfall",
               "test_nur_satzzeichen": "negativfall", "test_leer": "fehlerfall"}
+
+
+def test_unterstrich(run):
+    "Unterstriche und typografische Zeichen am Rand zaehlen nicht zum Wort"
+    r = run("_Haus_ Haus \u201eHaus\u201c ___", {})
+    assert r["word_count"] == 3 and r["top_words"] == [{"word": "haus", "count": 3}]
+
+
+def test_genau_drei(run):
+    "bei mehr als drei verschiedenen Woertern genau die drei haeufigsten"
+    r = run("d d d d c c c b b a e", {})
+    assert r["top_words"] == [{"word": "d", "count": 4}, {"word": "c", "count": 3}, {"word": "b", "count": 2}]
 
 
 def test_anzahl(run):
@@ -95,10 +122,10 @@ def test_leer(run):
     "leere Eingabe meldet Fehler"
     assert "error" in run("   ", {})
 '''
-REPORTS = {"test_report": {"passed": 8, "failed": 0, "sandbox": {"sandbox": "bwrap", "network": "getrennt"}},
-           "mutation_report": {"stub_empty": {"tests": 8, "faelschlich_bestanden": []},
-                               "stub_error": {"tests": 8, "faelschlich_bestanden": []}},
-           "security_check": {"ok": True, "imports": ["collections", "re"]}, "benchmark": None}
+REPORTS = {"test_report": {"passed": 10, "failed": 0, "sandbox": {"sandbox": "bwrap", "network": "getrennt"}},
+           "mutation_report": {"stub_empty": {"tests": 10, "faelschlich_bestanden": []},
+                               "stub_error": {"tests": 10, "faelschlich_bestanden": []}},
+           "security_check": {"ok": True, "imports": ["collections", "string", "unicodedata"]}, "benchmark": None}
 
 DEV_COMMENTS = TESTS.replace(
     'def test_gleichstand(run):',
