@@ -38,12 +38,26 @@ sys.path.insert(0, str(ROOT))
 from hermes_cap.autonomy import pipeline as pl  # noqa: E402
 from hermes_cap.llm.client import LLMClient, LLMResult, LLMUnavailable  # noqa: E402
 
-REQUIREMENT = ("HERMES soll ungewöhnliche Stromverbrauchsspitzen anhand historischer "
-               "Verbrauchsdaten erkennen und verständlich erklären.")
+TASKS = {   # acceptance benchmark -> requirement in natural language (synthetic data only)
+    "electricity": "HERMES soll ungewöhnliche Stromverbrauchsspitzen anhand historischer "
+                   "Verbrauchsdaten erkennen und verständlich erklären.",
+    "calendar": "HERMES soll in meiner Terminliste Überschneidungen finden und freie Zeitfenster vorschlagen.",
+    "subscriptions": "HERMES soll aus meinen Kontoumsätzen wiederkehrende Abos und Daueraufträge "
+                     "erkennen und deren jährliche Kosten ausrechnen.",
+}
+BIG_MODEL_BYTES = 2 * 1024 ** 3      # anything larger counts as a "large model" on the main instance
+MIN_FREE_GB = 24                     # free memory required before a local comparison model is loaded
+EXCLUSIVE_WAIT_S = 1500
 CENTER = os.environ.get("HERMES_CENTER_URL", "http://100.108.47.99:9090")
 COORD_LOG = Path("/home/andreas/HERMES_DATA/mission_control/model_coordinator.jsonl")
 NUM_CTX = 32768
 _OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+LOCAL_COMPARISON_MODELS = set()      # filled in main(): local models started by this script
+GUARD_WAITS = []                     # one entry per 20 s the memory guard had to wait
+MAIN_UNLOADS = []                    # times the HERMES main model was unloaded to avoid a double load
+MAIN_MODEL_GRACE_S = 360
 
 
 class _NoInventory:
@@ -79,9 +93,53 @@ class ComparisonClient(LLMClient):
         return {"available": True, "model": self._model, "reason": "",
                 "via": "mission_control.model_coordinator.hintergrund_chat"}
 
+    @property
+    def is_cloud(self) -> bool:
+        return self._model.endswith(":cloud")
+
+    def _other_big_models(self, mc) -> list:
+        try:
+            ps = mc._req(mc.INSTANZEN["hermes"], "/api/ps", timeout=5).get("models", [])
+        except Exception:  # noqa: BLE001
+            return []
+        return [m["name"] for m in ps if m.get("name") != self._model
+                and int(m.get("size") or 0) > BIG_MODEL_BYTES]
+
+    def _wait_exclusive(self, mc) -> None:
+        """
+        Local comparison models must not be loaded next to another large model (in the
+        prescreen two were loaded at once and free memory fell to 1.1 GB).
+          * our own comparison models from an earlier run are unloaded by us,
+          * for Mission Control's main model we first wait MAIN_MODEL_GRACE_S for its
+            own keep-alive to expire; only if it is still loaded then, and no
+            interactive/JARVIS request is active, it is unloaded (the coordinator
+            reloads it on demand). Every such unload is counted in the result.
+        """
+        if self.is_cloud:
+            return
+        deadline = time.monotonic() + EXCLUSIVE_WAIT_S
+        while True:
+            others = self._other_big_models(mc)
+            waited = EXCLUSIVE_WAIT_S - (deadline - time.monotonic())
+            for name in others:
+                if name != mc.HERMES_MODELL and name in LOCAL_COMPARISON_MODELS:
+                    mc._entladen(mc.INSTANZEN["hermes"], name)
+                elif name == mc.HERMES_MODELL and waited >= MAIN_MODEL_GRACE_S and not mc.interaktiv_aktiv():
+                    mc._entladen(mc.INSTANZEN["hermes"], name)
+                    MAIN_UNLOADS.append(self._model)
+            loaded_self = self._model in (loaded(11434) or [])
+            if not self._other_big_models(mc) and (loaded_self or mem_available_gb() >= MIN_FREE_GB):
+                return
+            if time.monotonic() > deadline:
+                raise LLMUnavailable("Speicherschutz: ein anderes grosses Modell blieb geladen bzw. zu wenig "
+                                     "freier Arbeitsspeicher - Modell wird nicht zusaetzlich geladen")
+            GUARD_WAITS.append(self._model)
+            time.sleep(20)
+
     def chat(self, system, user, *, purpose, think=True, json_format=False, frist_s=900,
              temperature=0.2, max_tokens=8000):
         mc = self._coordinator()
+        self._wait_exclusive(mc)
         body = {
             "model": self._model, "think": bool(think),
             "keep_alive": getattr(mc, "WARM_KEEP_ALIVE", "3m"),
@@ -198,12 +256,22 @@ def wait_for_idle_center():
         time.sleep(60)
 
 
+def unload_own(model: str) -> None:
+    """After a run, a local comparison model (never the HERMES main model) is unloaded again."""
+    client = ComparisonClient(model)
+    mc = client._coordinator()
+    if not client.is_cloud and model != mc.HERMES_MODELL:
+        mc._entladen(mc.INSTANZEN["hermes"], model)
+
+
 def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
-            exclusive: bool = True) -> dict:
+            exclusive: bool = True, task: str = "electricity") -> dict:
     if exclusive:
         wait_for_idle_center()
     safe = model.replace(":", "_").replace("/", "_")
-    data_dir = out_dir / f"{safe}_run{idx}"
+    data_dir = out_dir / f"{safe}_{task}_run{idx}"
+    GUARD_WAITS.clear()
+    MAIN_UNLOADS.clear()
     before = {"hermes_geladen": loaded(11434), "sprache_geladen": loaded(11436),
               "mem_available_gb": mem_available_gb()}
     start_iso = datetime.now().isoformat(timespec="seconds")
@@ -211,10 +279,13 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
     probe.start()
     t0 = time.monotonic()
     p = pl.Pipeline(data_dir, llm=ComparisonClient(model), source_root=ROOT)
-    job = p.new_job(REQUIREMENT, "electricity")
-    p.run(job["id"])
+    job = p.new_job(TASKS[task], task)
+    try:
+        p.run(job["id"])
+    finally:
+        probe.stop.set()
+        unload_own(model)
     wall = time.monotonic() - t0
-    probe.stop.set()
     job = p.jobs.get(job["id"])
     calls = job["model"]["calls"]
     b = job.get("benchmark") or {}
@@ -224,15 +295,17 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
     # benchmark numbers of the MODEL's own code: from model_result if a review happened,
     # otherwise the last benchmark the model's code produced (if it got that far)
     alone_p = mr.get("precision") if reached_review else b.get("precision")
-    alone_r = mr.get("recall_grosse_spitzen") if reached_review else b.get("recall_grosse_spitzen")
+    alone_r = mr.get("recall") if reached_review else b.get("recall")
     alone_bench = mr.get("benchmark_bestanden") if reached_review else bool(b.get("passed"))
     t_model_done = None
     if reached_review and mr.get("zeit"):
         t_model_done = round((datetime.fromisoformat(mr["zeit"].replace("Z", "+00:00"))
                               - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))).total_seconds())
     return {
-        "model": model, "run": idx, "phase": phase, "framework_commit": commit, "started": start_iso,
-        "parallel_zum_dienst": not exclusive,
+        "model": model, "run": idx, "auftrag": task, "phase": phase, "framework_commit": commit,
+        "started": start_iso, "parallel_zum_dienst": not exclusive,
+        "speicherschutz_wartezeit_s": 20 * len(GUARD_WAITS),
+        "hauptmodell_entladen_fuer_vergleichsmodell": len(MAIN_UNLOADS),
         "status": job["status"], "status_reason": job["status_reason"][:400],
         "fehlerart": job.get("failure_kind"),
         "technisches_limit": job.get("failure_kind") == "technisches_limit",
@@ -242,7 +315,7 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
             "pruefungsreif_ohne_codex": job.get("origin") == "modell_eigenstaendig",
             "eigene_tests_bestanden": bool(job.get("verified")) or reached_review,
             "benchmark_bestanden": bool(alone_bench),
-            "precision": alone_p, "recall_grosse_spitzen": alone_r,
+            "precision": alone_p, "recall": alone_r,
             "erste_pruefung_bestanden": mr.get("pruefung_bestanden"),
             "korrekturversuche": sum(1 for c in calls if c["purpose"] == "reparatur"),
             "neuentwuerfe": job.get("redesigns", 0),
@@ -261,7 +334,7 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
             "finalisierung_gelungen": bool(fz),
             "benchmark_bestanden": bool(b.get("passed")) if fz else None,
             "precision": b.get("precision") if fz else None,
-            "recall_grosse_spitzen": b.get("recall_grosse_spitzen") if fz else None,
+            "recall": b.get("recall") if fz else None,
             "tests_vorher_nachher": [fz["tests_anzahl_vorher"], fz["tests_anzahl_nachher"]] if fz else None,
             "abschlusspruefung_bestanden": (job["reviews"][-1]["passed"]
                                             if fz and len(job.get("reviews") or []) > 1 else None),
@@ -296,7 +369,7 @@ def rank_alone(r: dict) -> tuple:
     """
     a = r.get("modell_allein") or {}
     return (bool(a.get("pruefungsreif_ohne_codex")), bool(a.get("benchmark_bestanden")),
-            _f1(a.get("precision"), a.get("recall_grosse_spitzen")), bool(a.get("eigene_tests_bestanden")),
+            _f1(a.get("precision"), a.get("recall")), bool(a.get("eigene_tests_bestanden")),
             -(a.get("korrekturversuche") or 0), -(r.get("dauer_gesamt_s") or 10 ** 9))
 
 
@@ -304,57 +377,50 @@ def rank_final(r: dict) -> tuple:
     """Quality of the end result including Codex finalisation (higher is better)."""
     a, c = r.get("modell_allein") or {}, r.get("nach_codex") or {}
     p = c.get("precision") if c.get("finalisierung_gelungen") else a.get("precision")
-    rc = c.get("recall_grosse_spitzen") if c.get("finalisierung_gelungen") else a.get("recall_grosse_spitzen")
+    rc = c.get("recall") if c.get("finalisierung_gelungen") else a.get("recall")
     return (bool(r.get("vorlage_an_mission_control")), _f1(p, rc),
             bool(a.get("pruefungsreif_ohne_codex")), -(r.get("dauer_gesamt_s") or 10 ** 9))
 
 
-def record(out_dir: Path, model: str, idx: int, commit: str, phase: str, exclusive: bool) -> dict:
-    print(f"[{datetime.now():%d. %H:%M:%S}] start {phase} {model} run {idx}", flush=True)
+def record(out_dir: Path, model: str, idx: int, commit: str, phase: str, exclusive: bool,
+           task: str = "electricity") -> dict:
+    print(f"[{datetime.now():%d. %H:%M:%S}] start {phase} {task} {model} run {idx}", flush=True)
     try:
-        res = one_run(out_dir, model, idx, commit, phase, exclusive)
+        res = one_run(out_dir, model, idx, commit, phase, exclusive, task)
     except Exception as exc:  # noqa: BLE001 - recorded, comparison continues
-        res = {"model": model, "run": idx, "phase": phase, "status": "harness_error",
+        res = {"model": model, "run": idx, "auftrag": task, "phase": phase, "status": "harness_error",
                "status_reason": f"{type(exc).__name__}: {exc}", "ergebnis": "messfehler"}
     with open(out_dir / "results.jsonl", "a") as fh:
         fh.write(json.dumps(res, ensure_ascii=False) + "\n")
     a = res.get("modell_allein") or {}
     print(f"[{datetime.now():%d. %H:%M:%S}] {model} run {idx}: {res['status']} -> {res.get('ergebnis')} "
-          f"| allein P={a.get('precision')} R={a.get('recall_grosse_spitzen')} | {res.get('dauer_gesamt_s')} s",
+          f"| allein P={a.get('precision')} R={a.get('recall')} | {res.get('dauer_gesamt_s')} s",
           flush=True)
     return res
 
 
 def main():
     """
-    model_comparison.py <out_dir> --cloud <m>... --local <m>...
+    model_comparison.py <out_dir> --tasks <task>... --models <model>...
 
-    Prescreen only: one run per model under uniform conditions. Cloud models use no
-    local GPU, so their runs may overlap with the service's own queue (flagged in
-    every result); local models run only while the service is idle.
-    The script ENDS after the prescreen and writes both rankings. It never starts a
-    main comparison by itself - that is a separate, explicitly started step.
+    Main comparison: for every task (a different, previously unused development
+    order with its own immutable hand-written benchmark) every model gets one run,
+    task by task, model after model, never in parallel and only while the
+    Capability Center service is idle. Nothing is selected or started afterwards.
     """
     out_dir = Path(sys.argv[1])
     rest = sys.argv[2:]
-    cloud = rest[rest.index("--cloud") + 1:rest.index("--local")]
-    local = rest[rest.index("--local") + 1:]
+    tasks = rest[rest.index("--tasks") + 1:rest.index("--models")]
+    models = rest[rest.index("--models") + 1:]
+    assert all(t in TASKS for t in tasks), "unbekannter Auftrag"
+    LOCAL_COMPARISON_MODELS.update(m for m in models if not m.endswith(":cloud"))
     out_dir.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%h"],
                             capture_output=True, text=True).stdout.strip()
-    pre = [record(out_dir, m, 1, commit, "vorauswahl", exclusive=False) for m in cloud]
-    pre += [record(out_dir, m, 1, commit, "vorauswahl", exclusive=True) for m in local]
-    (out_dir / "vorauswahl.json").write_text(json.dumps({
-        "framework_commit": commit,
-        "rangfolge_modell_allein": [
-            {"model": r["model"], "schluessel": list(rank_alone(r)), "ergebnis": r.get("ergebnis")}
-            for r in sorted(pre, key=rank_alone, reverse=True)],
-        "rangfolge_nach_codex": [
-            {"model": r["model"], "schluessel": list(rank_final(r)), "ergebnis": r.get("ergebnis")}
-            for r in sorted(pre, key=rank_final, reverse=True)],
-        "technische_limitueberschreitungen": [r["model"] for r in pre if r.get("technisches_limit")],
-    }, ensure_ascii=False, indent=1))
-    print("VORAUSWAHL FERTIG - kein automatischer Hauptvergleich", flush=True)
+    for idx, task in enumerate(tasks, start=2):
+        for model in models:
+            record(out_dir, model, idx, commit, "hauptvergleich", True, task)
+    print("HAUPTVERGLEICH FERTIG", flush=True)
 
 
 if __name__ == "__main__":

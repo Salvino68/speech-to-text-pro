@@ -679,3 +679,96 @@ def test_codex_token_count_is_parsed():
     from hermes_cap.autonomy.codex_review import _tokens_used
     assert _tokens_used("hook: Stop\ntokens used\n5.901\n{}") == 5901
     assert _tokens_used("tokens used\n12,345") == 12345 and _tokens_used("nichts") == 0
+
+
+def test_new_benchmarks_separate_good_from_naive_solutions():
+    import csv, io, statistics
+    from datetime import date, datetime
+    from hermes_cap.benchmarks import calendar_slots as cal, subscriptions as sub
+
+    def good_cal(text, p):
+        ds, de, mm = p.get("day_start", "08:00"), p.get("day_end", "18:00"), p.get("min_minutes", 60)
+        ev, ign = [], 0
+        for r in csv.DictReader(io.StringIO(text)):
+            try:
+                s_ = datetime.strptime(r["start"], "%Y-%m-%dT%H:%M")
+                e_ = datetime.strptime(r["end"], "%Y-%m-%dT%H:%M")
+                if e_ <= s_:
+                    raise ValueError
+                ev.append((s_, e_, r["title"]))
+            except Exception:
+                ign += 1
+        ev.sort(key=lambda x: (x[0], x[2]))
+        conf = [{"first": a[2], "second": b[2]} for i, a in enumerate(ev) for b in ev[i + 1:]
+                if a[0].date() == b[0].date() and b[0] < a[1]]
+        m = lambda t: int(t[:2]) * 60 + int(t[3:])
+        f = lambda x: "%02d:%02d" % (x // 60, x % 60)
+        slots = []
+        for d in sorted({a[0].date() for a in ev}):
+            cur, hi = m(ds), m(de)
+            for s_, e_, _ in [x for x in ev if x[0].date() == d]:
+                a_, b_ = s_.hour * 60 + s_.minute, e_.hour * 60 + e_.minute
+                if min(a_, hi) - cur >= mm:
+                    slots.append({"date": d.isoformat(), "start": f(cur), "end": f(min(a_, hi))})
+                cur = max(cur, b_)
+            if hi - cur >= mm:
+                slots.append({"date": d.isoformat(), "start": f(cur), "end": f(hi)})
+        return {"conflicts": conf, "free_slots": slots, "ignored_rows": ign}
+
+    def naive_cal(text, p):            # touching counts as conflict
+        r = good_cal(text, p)
+        r["conflicts"].append({"first": "Fruehbesprechung", "second": "Kundentermin"})
+        return r
+
+    def parse(text):
+        out = {}
+        for r in csv.DictReader(io.StringIO(text)):
+            try:
+                d, a = date.fromisoformat(r["date"]), float(r["amount"])
+            except Exception:
+                continue
+            if a < 0:
+                out.setdefault(r["payee"].strip().lower(), []).append((d, -a))
+        return out
+
+    def good_sub(text, p):
+        subs = []
+        for k, v in parse(text).items():
+            v.sort()
+            gaps = [(b[0] - a[0]).days for a, b in zip(v, v[1:])]
+            med = statistics.median([x[1] for x in v])
+            stable = all(abs(x[1] - med) <= 0.1 * med for x in v)
+            if len(v) >= 3 and stable and all(26 <= g <= 35 for g in gaps):
+                subs.append({"payee": k, "interval": "monthly", "amount": med, "yearly_cost": med * 12})
+            elif len(v) >= 2 and stable and all(355 <= g <= 375 for g in gaps):
+                subs.append({"payee": k, "interval": "yearly", "amount": med, "yearly_cost": med})
+        return {"subscriptions": subs, "total_yearly_cost": sum(x["yearly_cost"] for x in subs)}
+
+    def naive_sub(text, p):            # every payee with three bookings
+        subs = [{"payee": k, "interval": "monthly", "amount": v[0][1], "yearly_cost": v[0][1] * 12}
+                for k, v in parse(text).items() if len(v) >= 3]
+        return {"subscriptions": subs, "total_yearly_cost": sum(x["yearly_cost"] for x in subs)}
+
+    assert cal.evaluate(good_cal)["passed"] is True and cal.evaluate(naive_cal)["passed"] is False
+    assert sub.evaluate(good_sub)["passed"] is True and sub.evaluate(naive_sub)["passed"] is False
+
+
+def test_reviewer_prompt_keeps_security_rules_and_exempts_only_developer_comments():
+    from hermes_cap.autonomy import codex_review as cr
+    p = cr._PROMPT
+    assert "Im Zweifel" in p and "Sicherheitsbedenken" in p            # ambiguity still counts as concern
+    assert "ausserhalb reiner Datenverarbeitung" in p and "DICH als Pruefer" in p
+    assert "Entwicklerkommentare" in p
+    assert 'not verdict["sicherheitsbedenken"]' in Path(cr.__file__).read_text()   # gate unchanged
+
+
+@needs_bwrap
+@pytest.mark.parametrize("task", ["electricity", "calendar", "subscriptions"])
+def test_every_acceptance_benchmark_runs_in_the_sandbox_and_stays_hidden(tmp_path, task):
+    from hermes_cap.autonomy.pipeline import BENCHMARKS
+    p = make(tmp_path, HAPPY)
+    job = p.new_job("x", task)
+    src = (ROOT / BENCHMARKS[task]).read_text()
+    ok, feedback = p._run_benchmark(job, GOOD, src)          # word counter obviously fails them
+    assert ok is False and job["benchmark"]["passed"] is False and "kriterien" in job["benchmark"]
+    assert "def evaluate" not in feedback and "_reference" not in feedback

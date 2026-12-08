@@ -243,7 +243,7 @@ function renderDetail(j){
     if (b) {
       kids.push(el("h3",{text:"Unabhängiger Abnahme-Benchmark (handgeschriebene Testdaten, dem Modell unbekannt)"}));
       if (b.kriterien) {
-        kids.push(el("p", {}, [el("b",{text: b.passed ? "Bestanden" : "Nicht bestanden"}), " · Recall große Spitzen " + b.recall_grosse_spitzen + " · Precision " + b.precision + " · falsch positiv " + b.falsch_positiv_gesamt + " · falsch negativ " + b.falsch_negativ_gross + " · Kontextspitzen " + b.kontext_spitzen_erkannt_info]));
+        kids.push(el("p", {}, [el("b",{text: b.passed ? "Bestanden" : "Nicht bestanden"}), " · " + (b.zusammenfassung || ("Precision " + b.precision + " · Recall " + b.recall))]));
         kids.push(el("table", {}, [el("tr", {}, [el("th",{text:"Kriterium"}), el("th",{text:"Ergebnis"})])].concat(Object.keys(b.kriterien).map(function(k){ return el("tr", {}, [el("td",{text:k}), el("td",{class: b.kriterien[k] ? "p" : "f", text: b.kriterien[k] ? "erfüllt" : "verletzt"})]); }))));
         kids.push(det("bsz", "Szenarien im Detail", [el("pre", {text: JSON.stringify(b.szenarien, null, 2)})]));
       } else kids.push(el("p", {class:"f", text: String(b.fehler)}));

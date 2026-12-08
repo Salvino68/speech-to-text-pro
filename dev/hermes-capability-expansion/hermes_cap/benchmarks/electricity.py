@@ -186,7 +186,10 @@ def evaluate(run):
         "passed": all(criteria.values()),
         "kriterien": criteria,
         "recall_grosse_spitzen": round(recall, 3),
+        "recall": round(recall, 3),
         "precision": round(precision, 3),
+        "zusammenfassung": "Precision %.3f · Recall grosse Spitzen %.3f · %d falsch positiv · %d falsch negativ"
+                           % (precision, recall, fp_total, large_total - large_hit),
         "falsch_negativ_gross": large_total - large_hit,
         "falsch_positiv_gesamt": fp_total,
         "kontext_spitzen_erkannt_info": "%d von %d (nicht bewertet)" % (ctx_hit, ctx_total),

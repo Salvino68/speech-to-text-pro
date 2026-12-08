@@ -79,7 +79,11 @@ POLICY_BLOCKS = (
      "Aufträge mit diesem Bezug werden hier nicht entwickelt."),
 )
 
-BENCHMARKS = {"electricity": "hermes_cap/benchmarks/electricity.py"}
+BENCHMARKS = {
+    "electricity": "hermes_cap/benchmarks/electricity.py",
+    "calendar": "hermes_cap/benchmarks/calendar_slots.py",
+    "subscriptions": "hermes_cap/benchmarks/subscriptions.py",
+}
 
 
 MAX_QUEUED_JOBS = 20
@@ -855,10 +859,8 @@ class Pipeline:
                         b_ok, feedback = self._run_benchmark(job, code, bench_source)
                         stage = "benchmark"
                         b = job["benchmark"]
-                        summary = (f"Recall grosse Spitzen {b.get('recall_grosse_spitzen')} · Precision "
-                                   f"{b.get('precision')} · falsch positiv {b.get('falsch_positiv_gesamt')} · "
-                                   f"falsch negativ {b.get('falsch_negativ_gross')}"
-                                   if "kriterien" in b else str(b.get("fehler")))
+                        summary = (b.get("zusammenfassung") or f"Precision {b.get('precision')} · "
+                                   f"Recall {b.get('recall')}") if "kriterien" in b else str(b.get("fehler"))
                         self._event(job, "BENCHMARK_OK" if b_ok else "BENCHMARK_FEHLER",
                                     "Unabhaengiger Abnahme-Benchmark "
                                     + ("bestanden" if b_ok else "nicht bestanden"), summary)
@@ -1070,7 +1072,7 @@ class Pipeline:
             "code_sha256": job["code_sha256"], "tests_bestanden": job["test_report"].get("passed"),
             "benchmark_bestanden": (job["benchmark"] or {}).get("passed") if job["benchmark"] else None,
             "precision": (job["benchmark"] or {}).get("precision"),
-            "recall_grosse_spitzen": (job["benchmark"] or {}).get("recall_grosse_spitzen"),
+            "recall": (job["benchmark"] or {}).get("recall"),
             "codezeilen": job["security_check"]["lines"], "zeit": _now(),
             "pruefung_bestanden": review["passed"],
         }
