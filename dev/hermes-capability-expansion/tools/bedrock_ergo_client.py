@@ -86,11 +86,14 @@ class BedrockErgoClient(LLMClient):
             except urllib.error.HTTPError as exc:
                 detail = _clean(exc.read().decode("utf-8", "replace"), key)
                 last = f"HTTP {exc.code}: {detail}"
+                if exc.code == 429 and getattr(self, "kontingent_sofort", False):
+                    raise LLMUnavailable(last, kontingent=True) from None    # Ersatzmodell steht bereit: sofort
                 if exc.code not in RETRY_STATUS:
                     raise LLMUnavailable(last) from None
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last = _clean(f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}", key)
-            time.sleep(5 * (attempt + 1))    # Nutzungslimit oder Stoerung: kurz warten, erneut versuchen
+            if attempt < 3:
+                time.sleep(5 * (attempt + 1))    # Nutzungslimit oder Stoerung: kurz warten, erneut versuchen
         # Einordnung des Adapters: antwortet Bedrock auch nach allen Wiederholungen mit 429 (Drosselung bzw.
         # Kontingent), gilt das Kontingent fuer diesen Auftragsschritt als ausgeschoepft.
         raise LLMUnavailable(last, kontingent=last.startswith("HTTP 429"))
@@ -98,7 +101,7 @@ class BedrockErgoClient(LLMClient):
     def _resolve(self) -> str:
         if self._model_id:
             return self._model_id
-        errors = []
+        errors, erschoepft = [], False
         for mid in MODEL_IDS:
             try:
                 self._post({"model": mid, "max_tokens": 8,
@@ -107,7 +110,9 @@ class BedrockErgoClient(LLMClient):
                 return mid
             except LLMUnavailable as exc:
                 errors.append(f"{mid}: {exc}")
-        raise LLMUnavailable("Ergo unter keiner bekannten Kennung erreichbar - " + " | ".join(errors))
+                erschoepft = erschoepft or exc.kontingent
+        raise LLMUnavailable("Ergo unter keiner bekannten Kennung erreichbar - " + " | ".join(errors),
+                             kontingent=erschoepft)
 
     def status(self) -> dict:
         try:

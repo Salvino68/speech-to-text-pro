@@ -36,24 +36,25 @@ class FallbackClient(LLMClient):
         self._gesperrt_bis = {}            # name -> monotone Zeit
         self._lock = threading.Lock()
         self.wechsel = []                  # [{"von", "nach", "grund", "zweck"}]
-        self._lokal = threading.local()
-
-    def letzte_versuche(self) -> int:
-        """Zahl der tatsaechlichen Modellversuche der letzten Anfrage dieses Threads (fuer die Aufrufgrenze)."""
-        return getattr(self._lokal, "versuche", 1)
+        self.vor_versuch = True            # Kennzeichen: chat() nimmt vor_versuch= entgegen (Budget je Versuch)
+        for _, c in self.clients[:-1]:     # solange ein Ersatz bereitsteht: Kontingentmeldung sofort weitergeben,
+            c.kontingent_sofort = True     # nicht erst auf demselben Modell wiederholen
 
     def _verfuegbar(self) -> list:
         now = self._clock()
         return [(n, c) for n, c in self.clients if self._gesperrt_bis.get(n, 0) <= now]
 
     def status(self) -> dict:
-        offen = self._verfuegbar()
-        if not offen:
-            return {"available": False, "model": None,
-                    "reason": "Kontingent aller qualifizierten Modelle ausgeschoepft"}
-        st = dict(offen[0][1].status())
-        st["ersatzmodelle"] = [n for n, _ in self.clients[1:]]
-        return st
+        """Das erste tatsaechlich verfuegbare qualifizierte Modell zaehlt - ein erschoepftes oder nicht
+        erreichbares Primaermodell verhindert den Ersatzweg nicht schon vor Entwicklungsbeginn."""
+        grund = "Kontingent aller qualifizierten Modelle ausgeschoepft"
+        for name, client in self._verfuegbar():
+            st = dict(client.status())
+            if st.get("available"):
+                st["ersatzmodelle"] = [n for n, _ in self.clients if n != name]
+                return st
+            grund = f"{name}: {st.get('reason')}"
+        return {"available": False, "model": None, "reason": grund}
 
     def _naechstes(self, versucht: set, vorher, grund: str, purpose: str):
         """Auswahl und Protokoll unter EINEM Schloss: beruecksichtigt Sperren, die parallele Anfragen eben setzten."""
@@ -71,7 +72,7 @@ class FallbackClient(LLMClient):
                 return name, client
         return None, None
 
-    def chat(self, system, user, *, purpose, **kw):
+    def chat(self, system, user, *, purpose, vor_versuch=None, **kw):
         grund, vorher, versucht = "", None, set()
         while True:                         # endet sicher: jedes Modell wird je Anfrage hoechstens einmal versucht
             name, client = self._naechstes(versucht, vorher, grund, purpose)
@@ -79,7 +80,8 @@ class FallbackClient(LLMClient):
                 raise LLMUnavailable("Kontingent aller qualifizierten Modelle ausgeschoepft"
                                      + (f" - zuletzt: {grund}" if grund else ""))
             versucht.add(name)
-            self._lokal.versuche = len(versucht)
+            if vor_versuch:
+                vor_versuch()               # Budgetreservierung des Aufrufers VOR dem Versuch (kann abbrechen)
             try:
                 return client.chat(system, user, purpose=purpose, **kw)
             except LLMUnavailable as exc:

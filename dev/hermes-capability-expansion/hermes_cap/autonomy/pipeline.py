@@ -309,6 +309,40 @@ Antwortformat (exakt): zuerst eine Zeile je Aenderung, beginnend mit "AENDERUNG:
 
 # ── Job store ────────────────────────────────────────────────────────────────
 
+_INSTANZEN = {}             # Datenverzeichnis -> gehaltene Sperre dieses Prozesses
+
+
+def _instanz_sperren(data_dir: Path) -> None:
+    key = str(Path(data_dir).resolve())
+    if key in _INSTANZEN:       # derselbe Prozess (z. B. Neuaufbau der Pipeline): Sperre wird bereits gehalten
+        return
+    fd = os.open(Path(data_dir) / ".instanz.sperre", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise RuntimeError(f"Das Datenverzeichnis {data_dir} wird bereits von einem anderen Pipeline-Prozess "
+                           "verwendet. Zwei Prozesse auf demselben Auftragsbestand sind nicht zulaessig.") from None
+    _INSTANZEN[key] = fd
+
+
+def unveraenderte_tests(vorher: str, nachher: str) -> str:
+    """'' wenn jeder bisherige Test unveraendert (gleicher Syntaxbaum, gleiche Kategorie) erhalten ist, sonst der Grund."""
+    def funktionen(src):
+        return {n.name: ast.dump(n) for n in ast.parse(src).body
+                if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
+    alt, neu = funktionen(vorher), funktionen(nachher)
+    kat_alt, kat_neu = read_test_categories(vorher)[1], read_test_categories(nachher)[1]
+    for name, baum in alt.items():
+        if name not in neu:
+            return f"bestehender Test {name} wurde entfernt"
+        if neu[name] != baum:
+            return f"bestehender Test {name} wurde veraendert"
+        if kat_neu.get(name) != kat_alt.get(name):
+            return f"Kategorie des bestehenden Tests {name} wurde veraendert"
+    return ""
+
+
 class JobStore:
     """Jobs as JSON files; survives service restarts."""
 
@@ -365,6 +399,10 @@ class Pipeline:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.caps_dir = self.data_dir / "capabilities"
         self.caps_dir.mkdir(exist_ok=True)
+        # Ein Datenverzeichnis gehoert genau EINEM Prozess (flock, vom Kern bei Prozessende freigegeben). Erst danach
+        # darf der Auftragsspeicher seine Neustartbehandlung ausfuehren - sonst koennte eine zweite Instanz laufende
+        # Auftraege eines anderen Prozesses als abgebrochen markieren.
+        _instanz_sperren(self.data_dir)
         self.jobs = JobStore(self.data_dir / "jobs")
         self.gate = ApprovalGate()
         self.store = CapabilityStore(str(self.data_dir / "registry.json"),
@@ -465,28 +503,24 @@ class Pipeline:
         if not enabled:
             raise Blocked(f"Kill Switch aktiv: {reason}")
 
-    def _versuche_buchen(self, job: dict) -> None:
-        """Ersatzmodell-Versuche derselben Anfrage zaehlen ebenfalls gegen MAX_MODEL_CALLS."""
-        extra = max(0, int(getattr(self.llm, "letzte_versuche", lambda: 1)()) - 1)
-        if extra:
-            with self._job_lock:
-                job["model"]["anfragen"] = job["model"].get("anfragen", 0) + extra
-
     def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
         self._check_killswitch()
-        with self._job_lock:       # Anfrage wird VOR dem Aufruf reserviert und zaehlt auch, wenn sie scheitert
-            if job["model"].get("anfragen", 0) >= MAX_MODEL_CALLS:
-                raise Failed(f"Obergrenze von {MAX_MODEL_CALLS} Modellanfragen je Auftrag erreicht - Abbruch.")
-            job["model"]["anfragen"] = job["model"].get("anfragen", 0) + 1
+        def reservieren():         # VOR jedem tatsaechlichen Modellversuch, auch auf einem Ersatzmodell
+            with self._job_lock:
+                if job["model"].get("anfragen", 0) >= MAX_MODEL_CALLS:
+                    raise Failed(f"Obergrenze von {MAX_MODEL_CALLS} Modellversuchen je Auftrag erreicht - Abbruch.")
+                job["model"]["anfragen"] = job["model"].get("anfragen", 0) + 1
+        if hasattr(self.llm, "vor_versuch"):       # Ersatzmodell-Client: reserviert selbst je Versuch
+            kw = dict(kw, vor_versuch=reservieren)
+        else:
+            reservieren()
         self._stage(job, f"Modell arbeitet: {title}")
         started = time.monotonic()
         try:
             res = self.llm.chat(system, user, purpose=purpose, **kw)
         except LLMUnavailable as exc:
-            self._versuche_buchen(job)
             self._zeit(job, "modell_wartezeit_s", time.monotonic() - started)
             raise ModelUnavailable(f"KI-Modell nicht verfuegbar: {exc}") from exc
-        self._versuche_buchen(job)
         wall = time.monotonic() - started
         # Rechenzeit meldet das Modell selbst; der Rest der Wanduhrzeit ist Warten (Einreihen, Vorrang fuer JARVIS, Laden).
         self._zeit(job, "modell_rechenzeit_s", min(wall, res.duration_s or 0))
@@ -1333,6 +1367,9 @@ class Pipeline:
         """
         q = job["korrektur_von"]
         requirement, spec = q["requirement"], q["spec"]
+        for pattern, reason in POLICY_BLOCKS:                    # vollstaendige Anforderung, nicht nur der Kurztitel
+            if pattern.search(requirement) or pattern.search(json.dumps(spec, ensure_ascii=False)):
+                raise Blocked(f"Sicherheitsregel: {reason}")
         if (q["verdict"] or {}).get("sicherheitsbedenken"):      # dieselbe Schranke wie im regulaeren Weg
             raise Blocked("Das Ausgangsurteil enthaelt Sicherheitsbedenken: "
                           + "; ".join(q["verdict"]["sicherheitsbedenken"])
@@ -1413,6 +1450,8 @@ class Pipeline:
         bench_before = job["benchmark"]
         n_before = len(read_test_categories(tests_before)[0])
         feedback, problem = "", ""
+        n_befunde = len([b for b in (verdict.get("befunde") or [])
+                         if isinstance(b, dict) and b.get("schwere") in ("hoch", "mittel")])
         was = "Codex-Finalisierung" if durch == "Codex" else "Modellkorrektur"
         for attempt in range(1, MAX_FINALIZE_ATTEMPTS + 1):
             if durch != "Codex":
@@ -1456,6 +1495,13 @@ class Pipeline:
                 feedback = "Testdatei unzulaessig: " + self._tests_problem(tests)
             elif len(read_test_categories(tests)[0]) < n_before:
                 feedback = f"Testanzahl gesunken (vorher {n_before})."
+            elif durch != "Codex" and unveraenderte_tests(tests_before, tests):
+                # Das Entwicklermodell darf seine eigene Pruefgrundlage nicht veraendern: jeder bisherige Test bleibt
+                # wortgleich erhalten (technische Schranke, nicht nur Anweisung).
+                feedback = "Testbasis veraendert: " + unveraenderte_tests(tests_before, tests) + "."
+            elif durch != "Codex" and len(read_test_categories(tests)[0]) < n_before + max(1, n_befunde):
+                feedback = (f"Zu wenige neue Tests: je Befund mindestens einer ({n_befunde} Befunde, "
+                            f"vorher {n_before} Tests).")
             else:
                 ok, mutation, feedback = self._mutation_check(job, tests)
                 if ok:

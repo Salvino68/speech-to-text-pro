@@ -1143,3 +1143,9 @@ def test_correction_job_keeps_safety_gate_and_substitute_attempts_count(tmp_path
     p2 = Pipeline(tmp_path / "z", llm=fb, reviewer=FakeReviewer(), source_root=None)
     job2 = run(p2)
     assert job2["model"]["anfragen"] == len(job2["model"]["calls"]) + 1     # der Fehlversuch zaehlt mit
+
+
+def test_developer_may_not_change_existing_tests():
+    assert pipeline_module.unveraenderte_tests(TESTS, MORE_TESTS) == ""
+    assert "veraendert" in pipeline_module.unveraenderte_tests(TESTS, VACUOUS + "\n")
+    assert "entfernt" in pipeline_module.unveraenderte_tests(MORE_TESTS, TESTS)
