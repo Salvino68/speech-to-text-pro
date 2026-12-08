@@ -32,7 +32,7 @@ MODEL_IDS = ("eu.amazon.ergo-1.0", "global.amazon.ergo-1.0", "amazon.ergo-1.0")
 NAME = "bedrock:ergo-1.0"
 RETRY_STATUS = (429, 500, 502, 503, 529)
 REASONING_HEADROOM = 150000      # zusaetzliche Token fuers Nachdenken (zaehlen bei Bedrock zum Antwortlimit)
-MAX_OUTPUT_TOKENS = 200000       # Modellgrenze laut Endpunkt: 1.048.568; hier bewusst begrenzt (Kosten, Frist)
+MAX_OUTPUT_TOKENS = 200000       # Modellgrenze laut Endpunkt: 1.048.568; bewusst begrenzt (Kosten, Frist)
 
 
 def _key() -> str:
@@ -86,22 +86,17 @@ class BedrockErgoClient(LLMClient):
             except urllib.error.HTTPError as exc:
                 detail = _clean(exc.read().decode("utf-8", "replace"), key)
                 last = f"HTTP {exc.code}: {detail}"
-                if exc.code == 429 and getattr(self, "kontingent_sofort", False):
-                    raise LLMUnavailable(last, kontingent=True) from None    # Ersatzmodell steht bereit: sofort
                 if exc.code not in RETRY_STATUS:
                     raise LLMUnavailable(last) from None
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last = _clean(f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}", key)
-            if attempt < 3:
-                time.sleep(5 * (attempt + 1))    # Nutzungslimit oder Stoerung: kurz warten, erneut versuchen
-        # Einordnung des Adapters: antwortet Bedrock auch nach allen Wiederholungen mit 429 (Drosselung bzw.
-        # Kontingent), gilt das Kontingent fuer diesen Auftragsschritt als ausgeschoepft.
-        raise LLMUnavailable(last, kontingent=last.startswith("HTTP 429"))
+            time.sleep(5 * (attempt + 1))    # Nutzungslimit oder Stoerung: kurz warten, erneut versuchen
+        raise LLMUnavailable(last)
 
     def _resolve(self) -> str:
         if self._model_id:
             return self._model_id
-        errors, erschoepft = [], False
+        errors = []
         for mid in MODEL_IDS:
             try:
                 self._post({"model": mid, "max_tokens": 8,
@@ -110,9 +105,7 @@ class BedrockErgoClient(LLMClient):
                 return mid
             except LLMUnavailable as exc:
                 errors.append(f"{mid}: {exc}")
-                erschoepft = erschoepft or exc.kontingent
-        raise LLMUnavailable("Ergo unter keiner bekannten Kennung erreichbar - " + " | ".join(errors),
-                             kontingent=erschoepft)
+        raise LLMUnavailable("Ergo unter keiner bekannten Kennung erreichbar - " + " | ".join(errors))
 
     def status(self) -> dict:
         try:
@@ -133,12 +126,6 @@ class BedrockErgoClient(LLMClient):
         budget = min(int(max_tokens) + REASONING_HEADROOM, MAX_OUTPUT_TOKENS)
         body = {"model": self._resolve(), "max_tokens": budget,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-        if not think:
-            # Wiederholung nach abgeschnittener Antwort (so geschehen: dreimal 40000 Token Nachdenken ohne Code):
-            # volles Budget, und die ausdrueckliche Bitte, nach kurzem Nachdenken sofort zu antworten.
-            body["max_tokens"] = MAX_OUTPUT_TOKENS
-            body["messages"][0]["content"] = system + ("\n\nWICHTIG: Denke nur kurz nach und gib dann sofort die "
-                                                       "vollstaendige Antwort im verlangten Format aus.")
         if not think and self._effort_ok:
             body["reasoning_effort"] = "low"      # die Pipeline bittet bei Wiederholungen um weniger Nachdenken
         started = time.monotonic()

@@ -28,7 +28,6 @@ approves or activates anything itself.
 """
 
 import ast
-import fcntl
 import hashlib
 import json
 import os
@@ -66,8 +65,6 @@ MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
 MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
 MAX_FINALIZE_ATTEMPTS = 2    # Codex finalisation attempts (second one gets the sandbox failure report)
 ANALYSE_MAX_TOKENS = 24000   # output budget of the analysis (reasoning shares this budget)
-MAX_BEFUNDRUNDEN = 2         # Runden, in denen das Entwicklermodell Pruefbefunde selbst behebt
-MAX_MODEL_CALLS = 40         # harte Obergrenze der Modellaufrufe je Auftrag (alle Schleifen zusammen)
 MIN_TESTS = 6
 CATEGORIES = ("normalfall", "grenzfall", "negativfall", "fehlerfall")
 
@@ -100,10 +97,6 @@ class QueueFull(Exception):
 
 class Blocked(Exception):
     """The job cannot be worked on (policy, missing model/sandbox, infeasible)."""
-
-
-class ModelUnavailable(Blocked):
-    """Das Entwicklermodell ist nicht erreichbar (kein Kill Switch, keine Sicherheitsregel)."""
 
 
 class _Covered(Blocked):
@@ -293,55 +286,7 @@ GRUND: <ein bis drei Saetze zur Ursache>
 danach genau ein ```python-Block mit der VOLLSTAENDIGEN korrigierten Datei (Code- oder Testdatei)."""
 
 
-_SYS_BEFUND = """Du bist Softwareentwickler der HERMES Capability Expansion. Deine Faehigkeit hat alle
-Sandbox-Tests bestanden, aber die unabhaengige Pruefung hat Befunde gemeldet. Du erhaeltst Anforderung,
-Spezifikation, aktuellen Code, die Tests und die Befunde.
-
-Behebe JEDEN Befund im Code - kleinste ausreichende Aenderung, keine ungeforderten neuen Regeln, gueltige
-Eingaben nicht einschraenken. Ergaenze die Testdatei um mindestens einen Test je Befund (Grenzfaelle),
-der den Fehler vorher aufgedeckt haette. Bestehende Tests bleiben vollstaendig erhalten und werden nicht
-abgeschwaecht; Format und Kategorien der Testdatei bleiben unveraendert.
-
-""" + _FRAME + """
-
-Antwortformat (exakt): zuerst eine Zeile je Aenderung, beginnend mit "AENDERUNG: ". Danach genau ZWEI
-```python-Bloecke: zuerst die VOLLSTAENDIGE korrigierte Faehigkeit, dann die VOLLSTAENDIGE Testdatei."""
-
 # ── Job store ────────────────────────────────────────────────────────────────
-
-_INSTANZEN = {}             # Datenverzeichnis -> gehaltene Sperre dieses Prozesses
-
-
-def _instanz_sperren(data_dir: Path) -> None:
-    key = str(Path(data_dir).resolve())
-    if key in _INSTANZEN:       # derselbe Prozess (z. B. Neuaufbau der Pipeline): Sperre wird bereits gehalten
-        return
-    fd = os.open(Path(data_dir) / ".instanz.sperre", os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        raise RuntimeError(f"Das Datenverzeichnis {data_dir} wird bereits von einem anderen Pipeline-Prozess "
-                           "verwendet. Zwei Prozesse auf demselben Auftragsbestand sind nicht zulaessig.") from None
-    _INSTANZEN[key] = fd
-
-
-def unveraenderte_tests(vorher: str, nachher: str) -> str:
-    """'' wenn jeder bisherige Test unveraendert (gleicher Syntaxbaum, gleiche Kategorie) erhalten ist, sonst der Grund."""
-    def funktionen(src):
-        return {n.name: ast.dump(n) for n in ast.parse(src).body
-                if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
-    alt, neu = funktionen(vorher), funktionen(nachher)
-    kat_alt, kat_neu = read_test_categories(vorher)[1], read_test_categories(nachher)[1]
-    for name, baum in alt.items():
-        if name not in neu:
-            return f"bestehender Test {name} wurde entfernt"
-        if neu[name] != baum:
-            return f"bestehender Test {name} wurde veraendert"
-        if kat_neu.get(name) != kat_alt.get(name):
-            return f"Kategorie des bestehenden Tests {name} wurde veraendert"
-    return ""
-
 
 class JobStore:
     """Jobs as JSON files; survives service restarts."""
@@ -399,10 +344,6 @@ class Pipeline:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.caps_dir = self.data_dir / "capabilities"
         self.caps_dir.mkdir(exist_ok=True)
-        # Ein Datenverzeichnis gehoert genau EINEM Prozess (flock, vom Kern bei Prozessende freigegeben). Erst danach
-        # darf der Auftragsspeicher seine Neustartbehandlung ausfuehren - sonst koennte eine zweite Instanz laufende
-        # Auftraege eines anderen Prozesses als abgebrochen markieren.
-        _instanz_sperren(self.data_dir)
         self.jobs = JobStore(self.data_dir / "jobs")
         self.gate = ApprovalGate()
         self.store = CapabilityStore(str(self.data_dir / "registry.json"),
@@ -423,10 +364,6 @@ class Pipeline:
             env_parallel = 1
         self.parallel = max(1, min(8, parallel if parallel is not None else env_parallel))
         self._slots = threading.BoundedSemaphore(self.parallel)
-        self._gestartet = set()
-        # Befunde der unabhaengigen Pruefung zuerst vom Entwicklermodell selbst beheben lassen (danach
-        # gelten dieselben unveraenderlichen Pruefungen und eine separate Abschlusspruefung).
-        self.entwickler_korrektur = os.environ.get("HERMES_CAP_ENTWICKLER_KORREKTUR", "1") != "0"
         self._job_lock = threading.RLock()      # ein Auftrag kann zwei Modellanfragen gleichzeitig stellen
         self._git_lock = threading.Lock()
         self._approve_lock = threading.Lock()
@@ -505,34 +442,19 @@ class Pipeline:
 
     def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
         self._check_killswitch()
-        def reservieren():         # VOR jedem tatsaechlichen Modellversuch, auch auf einem Ersatzmodell
-            with self._job_lock:
-                if job["model"].get("anfragen", 0) >= MAX_MODEL_CALLS:
-                    raise Failed(f"Obergrenze von {MAX_MODEL_CALLS} Modellversuchen je Auftrag erreicht - Abbruch.")
-                job["model"]["anfragen"] = job["model"].get("anfragen", 0) + 1
-        if hasattr(self.llm, "vor_versuch"):       # Ersatzmodell-Client: reserviert selbst je Versuch
-            kw = dict(kw, vor_versuch=reservieren)
-        else:
-            reservieren()
         self._stage(job, f"Modell arbeitet: {title}")
         started = time.monotonic()
         try:
             res = self.llm.chat(system, user, purpose=purpose, **kw)
         except LLMUnavailable as exc:
             self._zeit(job, "modell_wartezeit_s", time.monotonic() - started)
-            raise ModelUnavailable(f"KI-Modell nicht verfuegbar: {exc}") from exc
+            raise Blocked(f"KI-Modell nicht verfuegbar: {exc}") from exc
         wall = time.monotonic() - started
         # Rechenzeit meldet das Modell selbst; der Rest der Wanduhrzeit ist Warten (Einreihen, Vorrang fuer JARVIS, Laden).
         self._zeit(job, "modell_rechenzeit_s", min(wall, res.duration_s or 0))
         self._zeit(job, "modell_wartezeit_s", wall - min(wall, res.duration_s or 0))
         call = {"purpose": purpose, "title": title, **res.evidence()}
         with self._job_lock:
-            vorher = job["model"]["name"]
-            if vorher and vorher != res.model:
-                job["model"].setdefault("wechsel", []).append({"von": vorher, "nach": res.model, "zweck": purpose})
-                self._event(job, "MODELLWECHSEL", f"Ersatzmodell uebernimmt: {res.model}",
-                            f"{vorher} war nicht verfuegbar (Kontingent); der Schritt '{title}' lief ohne "
-                            f"Wartezeit auf dem qualifizierten Ersatzmodell {res.model}.")
             job["model"]["name"] = res.model
             job["model"]["calls"].append(call)
             job["truncated_calls"] += int(res.truncated)
@@ -588,32 +510,6 @@ class Pipeline:
     def run(self, job_id: str) -> dict:
         """Run one job to its end state. Up to `self.parallel` independent jobs run at the same time."""
         job = self.jobs.get(job_id)
-        with self._job_lock:               # jeder Auftrag wird genau einmal ausgefuehrt
-            if job is None or job["status"] != "queued" or job_id in self._gestartet:
-                return job
-            # Exklusive Uebernahme ueber Instanzen und Prozesse hinweg mit einer Dateisperre des Betriebssystems
-            # (flock): Sie wird fuer die ganze Laufzeit gehalten und vom Kern freigegeben, sobald der Prozess
-            # endet - auch nach einem Absturz bleibt also keine verwaiste Sperre zurueck.
-            sperre = os.open(self.jobs.dir / f"{job_id}.sperre", os.O_WRONLY | os.O_CREAT, 0o600)
-            try:
-                fcntl.flock(sperre, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                os.close(sperre)
-                return job
-            try:                           # Stand im gemeinsamen Speicher: nur ein wartender Auftrag wird begonnen.
-                auf_platte = json.loads((self.jobs.dir / f"{job_id}.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                auf_platte = job
-            if auf_platte.get("status") != "queued":   # anderswo begonnen/beendet (auch: nach Absturz "running")
-                os.close(sperre)                       # -> keine stille Wiederholung; Wiederaufnahme nur als neuer Auftrag
-                return job
-            self._gestartet.add(job_id)
-        try:
-            return self._run_uebernommen(job)
-        finally:
-            os.close(sperre)
-
-    def _run_uebernommen(self, job: dict) -> dict:
         waited = time.monotonic()
         with self._slots:
             self._zeit(job, "warteschlange_s", time.monotonic() - waited)
@@ -621,16 +517,6 @@ class Pipeline:
             self._event(job, "START", "Auftrag angenommen", job["description"])
             self._audit("job_started", job, "started", {"description": job["description"][:500]})
             try:
-                bereit, fehlend = self.freigabe_bereit()
-                job["freigabe_voraussetzungen"] = {"bereit": bereit, "fehlend": fehlend, "zeit": _now()}
-                if not bereit:
-                    self._event(job, "FREIGABEVORAUSSETZUNG_FEHLT",
-                                "Freigabevoraussetzungen unvollstaendig (vor Entwicklungsbeginn erkannt)",
-                                "; ".join(fehlend) + ". Das Ergebnis koennte Mission Control vorgelegt, "
-                                "aber so nicht freigegeben werden.")
-                    if os.environ.get("HERMES_CAP_FREIGABE_VORAB", "") == "streng":
-                        raise Blocked("Freigabevoraussetzungen fehlen - Auftrag nicht begonnen "
-                                      "(HERMES_CAP_FREIGABE_VORAB=streng): " + "; ".join(fehlend))
                 self._develop(job)
             except _Covered as exc:
                 self._finish(job, "covered", str(exc))
@@ -688,8 +574,6 @@ class Pipeline:
         self._event(job, "BEREIT", "Voraussetzungen geprueft",
                     f"Modell {st['model']} ueber Mission Control erreichbar · bwrap-Sandbox vorhanden")
 
-        if job.get("korrektur_von"):
-            return self._korrigieren(job)
         requirement = job["description"]
         bench_source = None
         if job["acceptance"]:
@@ -1317,10 +1201,6 @@ class Pipeline:
                                 "Der Pruefer hat Sicherheitsbedenken gemeldet: "
                                 + "; ".join(v["sicherheitsbedenken"]) + " Bei Sicherheitsbedenken "
                                 "findet keine Finalisierung statt. Die Faehigkeit bleibt Entwurf.")
-        if self.entwickler_korrektur:
-            v = self._befundrunden(job, requirement, spec, bench_source, v)
-            if v is None:
-                return
         if not self._finalize(job, requirement, spec, bench_source, v):
             return
         final = self._codex_review(job, requirement, spec, "Separate Abschlusspruefung")
@@ -1333,112 +1213,7 @@ class Pipeline:
         job["origin"] = "codex_finalisiert"
         self._submit(job)
 
-    def _befundrunden(self, job, requirement, spec, bench_source, v):
-        """
-        Das Entwicklermodell behebt die Befunde der unabhaengigen Pruefung selbst (hoechstens
-        MAX_BEFUNDRUNDEN Runden, jede mit separater Abschlusspruefung). Rueckgabe None: Auftrag ist
-        abgeschlossen (vorgelegt oder wegen Sicherheitsbedenken beendet); sonst das letzte Urteil.
-        """
-        for runde in range(1, MAX_BEFUNDRUNDEN + 1):
-            # _finalize(durch="Entwicklermodell") beendet den Auftrag NIE selbst: bei False ist der gepruefte
-            # Stand von vorher wiederhergestellt und der Auftrag laeuft weiter (Status "running").
-            if not self._finalize(job, requirement, spec, bench_source, v, durch="Entwicklermodell"):
-                assert job["status"] == "running"
-                return v
-            final = self._codex_review(job, requirement, spec, f"Abschlusspruefung der Modellkorrektur {runde}")
-            if final["passed"]:
-                job["origin"] = "modell_nach_befund_korrigiert"
-                self._submit(job)
-                return None
-            v = final["verdict"]
-            if v.get("sicherheitsbedenken"):
-                self._write_artifacts(job)
-                self._finish(job, "review_failed",
-                             "Der Pruefer hat nach der Modellkorrektur Sicherheitsbedenken gemeldet: "
-                             + "; ".join(v["sicherheitsbedenken"]) + " Die Faehigkeit bleibt Entwurf.")
-                return None
-        return v
-
-    def _korrigieren(self, job: dict) -> None:
-        """
-        Korrekturauftrag: eine vorhandene Faehigkeit (Anforderung, Spezifikation, Code, Tests, Befunde der
-        Pruefung) wird vom Entwicklermodell korrigiert. Ausgangsstand und Korrektur durchlaufen dieselben
-        Sandbox-Pruefungen; vorgelegt wird nur nach bestandener unabhaengiger Abschlusspruefung.
-        """
-        q = job["korrektur_von"]
-        requirement, spec = q["requirement"], q["spec"]
-        for pattern, reason in POLICY_BLOCKS:                    # vollstaendige Anforderung, nicht nur der Kurztitel
-            if pattern.search(requirement) or pattern.search(json.dumps(spec, ensure_ascii=False)):
-                raise Blocked(f"Sicherheitsregel: {reason}")
-        if (q["verdict"] or {}).get("sicherheitsbedenken"):      # dieselbe Schranke wie im regulaeren Weg
-            raise Blocked("Das Ausgangsurteil enthaelt Sicherheitsbedenken: "
-                          + "; ".join(q["verdict"]["sicherheitsbedenken"])
-                          + " Bei Sicherheitsbedenken findet keine Korrektur statt.")
-        bench_source = None                                      # urspruenglicher Abnahme-Benchmark gilt weiter
-        if job["acceptance"]:
-            bench_source = (self.source_root / BENCHMARKS[job["acceptance"]]).read_text(encoding="utf-8")
-        job["spec"], job["cap_id"] = spec, spec["cap_id"]
-        self._set_code(job, q["code"], f"Ausgangsstand aus Auftrag {q['job']}")
-        problem = self._tests_problem(q["tests"])
-        if problem:
-            raise Failed("Ausgangstests unzulaessig: " + problem)
-        ok, mutation, feedback = self._mutation_check(job, q["tests"])
-        if ok:
-            ok, report, feedback = self._run_tests(job, q["code"], q["tests"])
-        if ok and bench_source:
-            ok, feedback = self._run_benchmark(job, q["code"], bench_source)
-        if not ok:
-            raise Failed("Der Ausgangsstand besteht die Sandbox-Pruefungen nicht: " + str(feedback)[:800])
-        job["tests_source"], job["test_report"], job["mutation_report"] = q["tests"], report, mutation
-        self._demo(job, spec, q["code"])
-        self._version_and_register(job, spec, q["code"], q["tests"])
-        v = self._befundrunden(job, requirement, spec, bench_source, q["verdict"])
-        if v is not None and job["status"] == "running":
-            self._write_artifacts(job)
-            self._finish(job, "review_failed", "Die Korrektur der Pruefbefunde durch das Entwicklermodell ist "
-                         "nicht gelungen oder hat die Abschlusspruefung nicht bestanden: "
-                         + str(v.get("begruendung", ""))[:800] + " Nichts wird Mission Control vorgelegt.")
-
-    def new_correction_job(self, quelle: dict) -> dict:
-        """quelle: {"job", "requirement", "spec", "code", "tests", "verdict"} eines frueheren Auftrags."""
-        job = self.new_job("Korrektur der Pruefbefunde: " + quelle["requirement"][:300],
-                           quelle.get("acceptance"))
-        job["korrektur_von"] = quelle
-        self.jobs.save(job)
-        return job
-
-    def _developer_fix(self, job, requirement, spec, code, tests, verdict, feedback) -> dict:
-        """The developer model corrects review findings itself. Same result shape as reviewer.finalize()."""
-        out = {"available": False, "result": None, "error": "", "duration_s": 0, "codex_tokens": 0}
-        user = (self._spec_text(requirement, spec)
-                + "\n\n===== AKTUELLER CODE =====\n```python\n" + code + "```"
-                + "\n\n===== TESTDATEI =====\n```python\n" + tests + "```"
-                + "\n\n===== BEFUNDE DER UNABHAENGIGEN PRUEFUNG =====\n"
-                + json.dumps({k: verdict.get(k) for k in ("begruendung", "befunde")}, ensure_ascii=False, indent=1)
-                + (f"\n\n===== FEHLERBERICHT DEINES VORIGEN VERSUCHS =====\n{feedback}" if feedback else ""))
-        try:
-            res = self._ask(job, "befundkorrektur", "Pruefbefunde beheben und Tests ergaenzen", _SYS_BEFUND,
-                            user, max_tokens=32000, think=True)
-        except ModelUnavailable as exc:    # NUR Nichterreichbarkeit des Modells erlaubt den Ersatzweg (Codex);
-            out["error"] = str(exc)        # Kill Switch und jede andere Blockierung brechen den Auftrag ab
-            out["modell_fehlt"] = True
-            return out
-        out["duration_s"] = round(res.duration_s or 0, 1)
-        blocks = re.findall(r"```(?:python|py)[ \t]*\n(.*?)```", res.text, re.S)
-        if len(blocks) != 2:
-            out["error"] = ("Antwort enthielt nicht genau zwei Python-Bloecke"
-                            + (" (am Token-Limit abgeschnitten)" if res.truncated else ""))
-            return out
-        changes = [z.split(":", 1)[1].strip() for z in res.text.splitlines() if z.startswith("AENDERUNG:")]
-        out["available"] = True
-        out["result"] = {"nicht_behebbar": False, "begruendung": "Korrektur durch das Entwicklermodell",
-                         "capability_py": blocks[0], "tests_py": blocks[1],
-                         "aenderungen": changes or ["(keine Aenderungsliste angegeben)"],
-                         "dokumentation_md": "", "eingabeformat": "", "ausgabeformat": ""}
-        return out
-
-    def _finalize(self, job: dict, requirement: str, spec: dict, bench_source, verdict: dict,
-                  durch: str = "Codex") -> bool:
+    def _finalize(self, job: dict, requirement: str, spec: dict, bench_source, verdict: dict) -> bool:
         """
         Codex corrects code, extends tests and writes documentation (text only, in
         its capsule). The pipeline then applies the SAME immutable gates as for
@@ -1450,37 +1225,22 @@ class Pipeline:
         bench_before = job["benchmark"]
         n_before = len(read_test_categories(tests_before)[0])
         feedback, problem = "", ""
-        n_befunde = len([b for b in (verdict.get("befunde") or [])
-                         if isinstance(b, dict) and b.get("schwere") in ("hoch", "mittel")])
-        was = "Codex-Finalisierung" if durch == "Codex" else "Modellkorrektur"
         for attempt in range(1, MAX_FINALIZE_ATTEMPTS + 1):
-            if durch != "Codex":
-                self._stage(job, f"Korrektur der Pruefbefunde durch das Entwicklermodell (Versuch {attempt})")
-                fin = self._developer_fix(job, requirement, spec, code_before, tests_before, verdict, feedback)
-                if not fin["available"]:
-                    feedback = problem = fin["error"]
-                    self._event(job, "MODELLKORREKTUR_ABGELEHNT",
-                                f"Modellkorrektur abgelehnt (Versuch {attempt})", problem)
-                    if fin.get("modell_fehlt"):
-                        break              # nicht erreichbar: kein weiterer Versuch
-                    continue
-                r = fin["result"]
-            else:
-                self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
-                fin_started = time.monotonic()
-                fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
-                                             self._reports(job), feedback)
-                self._zeit(job, "finalisierung_s", time.monotonic() - fin_started)
-                job["codex"]["calls"] += 1
-                job["codex"]["tokens"] += fin.get("codex_tokens") or 0
-                job["codex"]["duration_s"] += fin.get("duration_s") or 0
-                self._audit("codex_finalize", job, "answer" if fin["available"] else "unavailable",
-                            {"attempt": attempt, "error": fin["error"][:300]})
-                if not fin["available"]:
-                    problem = f"Codex-Finalisierung nicht verfuegbar: {fin['error']}"
-                    self._event(job, "FINALISIERUNG_FEHLT", "Codex-Finalisierung nicht verfuegbar", fin["error"])
-                    break
-                r = fin["result"]
+            self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
+            fin_started = time.monotonic()
+            fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
+                                         self._reports(job), feedback)
+            self._zeit(job, "finalisierung_s", time.monotonic() - fin_started)
+            job["codex"]["calls"] += 1
+            job["codex"]["tokens"] += fin.get("codex_tokens") or 0
+            job["codex"]["duration_s"] += fin.get("duration_s") or 0
+            self._audit("codex_finalize", job, "answer" if fin["available"] else "unavailable",
+                        {"attempt": attempt, "error": fin["error"][:300]})
+            if not fin["available"]:
+                problem = f"Codex-Finalisierung nicht verfuegbar: {fin['error']}"
+                self._event(job, "FINALISIERUNG_FEHLT", "Codex-Finalisierung nicht verfuegbar", fin["error"])
+                break
+            r = fin["result"]
             if r["nicht_behebbar"]:
                 problem = "Codex haelt die Befunde fuer nicht behebbar: " + r["begruendung"]
                 self._event(job, "NICHT_BEHEBBAR", "Codex: Befunde nicht behebbar", r["begruendung"])
@@ -1495,13 +1255,6 @@ class Pipeline:
                 feedback = "Testdatei unzulaessig: " + self._tests_problem(tests)
             elif len(read_test_categories(tests)[0]) < n_before:
                 feedback = f"Testanzahl gesunken (vorher {n_before})."
-            elif durch != "Codex" and unveraenderte_tests(tests_before, tests):
-                # Das Entwicklermodell darf seine eigene Pruefgrundlage nicht veraendern: jeder bisherige Test bleibt
-                # wortgleich erhalten (technische Schranke, nicht nur Anweisung).
-                feedback = "Testbasis veraendert: " + unveraenderte_tests(tests_before, tests) + "."
-            elif durch != "Codex" and len(read_test_categories(tests)[0]) < n_before + max(1, n_befunde):
-                feedback = (f"Zu wenige neue Tests: je Befund mindestens einer ({n_befunde} Befunde, "
-                            f"vorher {n_before} Tests).")
             else:
                 ok, mutation, feedback = self._mutation_check(job, tests)
                 if ok:
@@ -1513,7 +1266,7 @@ class Pipeline:
                         job["tests_source"] = tests
                         job["rounds"] += 1
                         job["finalization"] = {
-                            "durch": durch, "versuche": attempt, "duration_s": fin["duration_s"],
+                            "durch": "Codex", "versuche": attempt, "duration_s": fin["duration_s"],
                             "aenderungen": r["aenderungen"], "begruendung": r["begruendung"],
                             "dokumentation_md": r["dokumentation_md"],
                             "eingabeformat": r["eingabeformat"], "ausgabeformat": r["ausgabeformat"],
@@ -1521,24 +1274,21 @@ class Pipeline:
                             "tests_anzahl_vorher": n_before,
                             "tests_anzahl_nachher": len(report["tests"]),
                         }
-                        self._set_code(job, code, f"{was}: " + "; ".join(r["aenderungen"])[:400])
-                        self._event(job, "FINALISIERT", f"{was} besteht alle Sandbox-Tests"
+                        self._set_code(job, code, "Codex-Finalisierung: " + "; ".join(r["aenderungen"])[:400])
+                        self._event(job, "FINALISIERT", "Codex-Finalisierung besteht alle Sandbox-Tests"
                                     + (" und den Abnahme-Benchmark" if bench_source else ""),
                                     f"{report['passed']} von {len(report['tests'])} Tests "
                                     f"(vorher {n_before}) · Aenderungen:\n- " + "\n- ".join(r["aenderungen"]))
                         self._demo(job, spec, code)
                         self._version_and_register(job, spec, code, tests)
                         return True
-            problem = f"{was} besteht die unveraenderlichen Pruefungen nicht: {feedback}"
+            problem = f"Codex-Finalisierung besteht die unveraenderlichen Pruefungen nicht: {feedback}"
             self._event(job, "FINALISIERUNG_ABGELEHNT",
-                        f"{was} abgelehnt (Versuch {attempt})", feedback[:1500])
+                        f"Codex-Finalisierung abgelehnt (Versuch {attempt})", feedback[:1500])
         # restore the model's own verified state; nothing of a rejected finalisation is kept
         job["tests_source"] = tests_before
         job["benchmark"] = bench_before
         self._write_artifacts(job)
-        if durch != "Codex":     # nichts uebernommen; die regulaere Codex-Finalisierung folgt
-            self._event(job, "MODELLKORREKTUR_GESCHEITERT", "Modellkorrektur nicht uebernommen", problem[:1500])
-            return False
         self._finish(job, "review_failed",
                      "Die Pruefung des Modellergebnisses wurde nicht bestanden und die Finalisierung "
                      f"gelang nicht. {problem} Die Faehigkeit bleibt Entwurf und wird Mission Control "
@@ -1554,12 +1304,8 @@ class Pipeline:
         shadow, _ = is_shadow_mode_enabled()
         job["approval"] = {"state": "wartet", "verified": False, "detail":
                            "Wartet auf Ed25519-Signatur von Mission Control."}
-        how = {"modell_eigenstaendig": "vom Modell eigenstaendig entwickelt",
-               "modell_nach_befund_korrigiert": "vom Modell entwickelt und nach Pruefbefunden selbst korrigiert",
-               }.get(job["origin"], "vom Modell entwickelt und durch Codex finalisiert")
-        bereit, fehlend = self.freigabe_bereit()
-        if not bereit:
-            job["approval"]["detail"] += " Freigabe derzeit nicht moeglich: " + "; ".join(fehlend)
+        how = ("vom Modell eigenstaendig entwickelt" if job["origin"] == "modell_eigenstaendig"
+               else "vom Modell entwickelt und durch Codex finalisiert")
         self._finish(job, "awaiting_approval",
                      f"Entwicklung, Sandbox-Tests und unabhaengige Pruefung abgeschlossen ({how}). "
                      "Status PENDING_REVIEW. Nur Mission Control kann freigeben."
@@ -1568,8 +1314,7 @@ class Pipeline:
 
     def statistics(self) -> dict:
         """Separate record: developed by the model alone vs. only through Codex finalisation."""
-        out = {"modell_eigenstaendig": [], "modell_nach_befund_korrigiert": [], "codex_finalisiert": [],
-               "nicht_erfolgreich": 0,
+        out = {"modell_eigenstaendig": [], "codex_finalisiert": [], "nicht_erfolgreich": 0,
                "technisches_limit": 0, "blockiert_oder_abgedeckt": 0, "in_arbeit": 0}
         for j in self.jobs.list():
             if j["status"] in ("awaiting_approval", "approved") and not j.get("origin"):
@@ -1626,25 +1371,6 @@ class Pipeline:
                 "error": sb.get("error") or result.get("error"),
                 "sandbox": {k: sb[k] for k in ("sandbox", "network", "returncode", "duration_s")},
                 "hinweis": "Probelauf in der DEV-Sandbox, keine produktive Ausfuehrung."}
-
-    def freigabe_bereit(self) -> tuple:
-        """
-        Vorabpruefung der Freigabevoraussetzungen: (bereit, [fehlende Voraussetzungen]).
-        Prueft nur, ob eine spaetere Freigabe durch Mission Control technisch moeglich WAERE - die
-        Signaturpruefung selbst bleibt unveraendert und fail closed.
-        """
-        fehlend = []
-        if self.mc_public_key() is None:
-            fehlend.append("oeffentlicher Ed25519-Schluessel von Mission Control nicht hinterlegt "
-                           "(HERMES_MC_PUBLIC_KEY oder HERMES_MC_PUBLIC_KEY_FILE)")
-        enabled, ks = is_capability_expansion_enabled()
-        if not enabled:
-            fehlend.append(f"Kill Switch aktiv: {ks}")
-        if not self.reviewer.available():
-            fehlend.append("unabhaengige Codex-Pruefung nicht verfuegbar")
-        if not self.sandbox.available():
-            fehlend.append("Sandbox nicht verfuegbar")
-        return not fehlend, fehlend
 
     @staticmethod
     def mc_public_key() -> Optional[bytes]:

@@ -30,12 +30,6 @@ DEFAULT_COORDINATOR = "/home/andreas/AI_Pipeline/scripts/mission_control/model_c
 class LLMUnavailable(RuntimeError):
     """No usable model — the caller must block the job, never fall back."""
 
-    def __init__(self, *args, kontingent: bool = False):
-        super().__init__(*args)
-        # Vom ADAPTER gesetzte Einordnung: das Kontingent dieses Modells ist ausgeschoepft. Nur diese
-        # ausdrueckliche Kennzeichnung erlaubt den Wechsel auf ein Ersatzmodell (kein Raten aus Fehlertexten).
-        self.kontingent = bool(kontingent)
-
 
 @dataclass
 class LLMResult:
