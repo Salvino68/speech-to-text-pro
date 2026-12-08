@@ -1,0 +1,128 @@
+"""
+Separater ENTWICKLUNGSADAPTER fuer Amazon Ergo 1.0 ueber Amazon Bedrock (Region eu-north-1).
+
+Nur fuer die Capability-Entwicklung und den Modellvergleich - mit synthetischen Auftraegen.
+Bewusst getrennt von allem Produktiven:
+  * Das produktive JARVIS-Gateway (BEDROCK_EUSC) wird weder benutzt noch veraendert.
+  * Der Adapter laeuft nicht ueber den Modell-Koordinator von Mission Control; er laedt kein
+    lokales Modell und beruehrt JARVIS nicht.
+  * Der API-Schluessel bleibt auf dem Server: Er wird erst im Augenblick des Aufrufs aus der
+    geschuetzten Datei gelesen, nur im Authorization-Header verwendet und nie ausgegeben,
+    gespeichert, protokolliert oder in Fehlermeldungen uebernommen.
+  * Fester Endpunkt eu-north-1; kein Ausweichen auf andere Regionen oder Anbieter.
+
+Vorgaben des Eigentuemers vom 08.12.2026: vorhandene serverseitige Authentifizierung ueber
+einen separaten Entwicklungsadapter; keine Schluessel ausgeben, kopieren oder uebertragen.
+"""
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from hermes_cap.llm.client import LLMClient, LLMResult, LLMUnavailable
+
+KEY_FILE = Path.home() / ".config" / "hermes" / "bedrock-ergo.key"
+REGION = "eu-north-1"
+ENDPOINT = f"https://bedrock-runtime.{REGION}.amazonaws.com/openai/v1/chat/completions"
+# Kennungen, unter denen Ergo je nach Einrichtung erreichbar ist; die erste funktionierende gilt.
+MODEL_IDS = ("eu.amazon.ergo-1.0", "global.amazon.ergo-1.0", "amazon.ergo-1.0")
+NAME = "bedrock:ergo-1.0"
+RETRY_STATUS = (429, 500, 502, 503, 529)
+
+
+def _key() -> str:
+    """Schluessel aus der geschuetzten Datei. Nur fuer den Header; niemals zurueck in Texte."""
+    try:
+        st = KEY_FILE.stat()
+        if st.st_mode & 0o077:
+            raise LLMUnavailable("Schluesseldatei ist fuer andere lesbar - Aufruf verweigert")
+        raw = KEY_FILE.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise LLMUnavailable(f"Schluesseldatei nicht lesbar ({type(exc).__name__})") from None
+    for line in raw.splitlines():            # erlaubt: nur der Schluessel, oder NAME=Schluessel
+        line = line.strip()
+        if line and not line.startswith("#"):
+            value = line.split("=", 1)[1] if "=" in line.split()[0] and line.split("=", 1)[0].isidentifier() else line
+            value = value.strip().strip("'\"")
+            if value:
+                return value
+    raise LLMUnavailable("Schluesseldatei ist leer")
+
+
+def _clean(text: str, key: str) -> str:
+    """Fehlertexte duerfen den Schluessel nie enthalten."""
+    return (text or "").replace(key, "[SCHLUESSEL]")[:300]
+
+
+class BedrockErgoClient(LLMClient):
+    """Gleiche Schnittstelle wie LLMClient; kein Fallback auf ein anderes Modell."""
+
+    is_cloud = True
+
+    def __init__(self):                      # kein Koordinator, keine lokale Modellverwaltung
+        self._model_id = os.environ.get("HERMES_ERGO_MODEL_ID") or None
+
+    def _post(self, body: dict, timeout: float) -> dict:
+        key = _key()
+        data = json.dumps(body).encode("utf-8")
+        last = "unbekannter Fehler"
+        for attempt in range(4):
+            req = urllib.request.Request(ENDPOINT, data=data, method="POST", headers={
+                "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = _clean(exc.read().decode("utf-8", "replace"), key)
+                last = f"HTTP {exc.code}: {detail}"
+                if exc.code not in RETRY_STATUS:
+                    raise LLMUnavailable(last) from None
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last = _clean(f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}", key)
+            time.sleep(5 * (attempt + 1))    # Nutzungslimit oder Stoerung: kurz warten, erneut versuchen
+        raise LLMUnavailable(last)
+
+    def _resolve(self) -> str:
+        if self._model_id:
+            return self._model_id
+        errors = []
+        for mid in MODEL_IDS:
+            try:
+                self._post({"model": mid, "max_tokens": 8,
+                            "messages": [{"role": "user", "content": "Antworte mit: ok"}]}, 60)
+                self._model_id = mid
+                return mid
+            except LLMUnavailable as exc:
+                errors.append(f"{mid}: {exc}")
+        raise LLMUnavailable("Ergo unter keiner bekannten Kennung erreichbar - " + " | ".join(errors))
+
+    def status(self) -> dict:
+        try:
+            mid = self._resolve()
+        except LLMUnavailable as exc:
+            return {"available": False, "model": NAME, "reason": str(exc)}
+        return {"available": True, "model": NAME, "reason": "",
+                "via": f"Entwicklungsadapter Amazon Bedrock {REGION} ({mid})"}
+
+    def chat(self, system, user, *, purpose, think=True, json_format=False, frist_s=900,
+             temperature=0.2, max_tokens=8000):
+        body = {"model": self._resolve(), "temperature": temperature, "max_tokens": int(max_tokens),
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+        started = time.monotonic()
+        resp = self._post(body, min(float(frist_s), 900.0))
+        choice = (resp.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        text = (msg.get("content") or "").strip()
+        truncated = choice.get("finish_reason") == "length"
+        if not text:
+            if truncated:
+                text = "(Antwort leer: Token-Limit waehrend des Nachdenkens erreicht)"
+            else:
+                raise LLMUnavailable("leere Antwort")
+        usage = resp.get("usage") or {}
+        thinking = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        return LLMResult(text, NAME, int(usage.get("prompt_tokens") or 0),
+                         int(usage.get("completion_tokens") or 0), time.monotonic() - started,
+                         0, len(thinking) if isinstance(thinking, str) else 0, truncated)

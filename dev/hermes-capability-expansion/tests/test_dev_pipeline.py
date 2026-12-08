@@ -885,3 +885,49 @@ def test_unavailable_review_is_never_cached(tmp_path):
     p = Pipeline(tmp_path / "data", llm=FakeLLM(_script()), reviewer=rv, source_root=ROOT)
     job = p.run(p.new_job("Zaehle die Woerter in einem Text")["id"])
     assert job["status"] == "blocked" and not list(p.review_cache.glob("*.json"))
+
+
+def test_bedrock_dev_adapter_never_leaks_the_key_and_uses_fixed_region(tmp_path, monkeypatch):
+    """The key is read only for the header; it never appears in results, status or error texts."""
+    import sys, urllib.error, io
+    sys.path.insert(0, str(ROOT / "tools"))
+    import bedrock_ergo_client as bc
+    secret = "ABSK-geheim-0123456789"
+    keyfile = tmp_path / "k.key"
+    keyfile.write_text("AWS_BEARER_TOKEN_BEDROCK=" + secret + "\n")
+    keyfile.chmod(0o600)
+    monkeypatch.setattr(bc, "KEY_FILE", keyfile)
+    monkeypatch.setattr(bc.time, "sleep", lambda s: None)
+    seen = []
+
+    class Resp:
+        def __init__(self, payload): self.payload = payload
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return json.dumps(self.payload).encode()
+
+    def fake_urlopen(req, timeout=0):
+        seen.append((req.full_url, req.headers.get("Authorization"), json.loads(req.data)))
+        body = json.loads(req.data)
+        if body["model"] == "eu.amazon.ergo-1.0":
+            raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, io.BytesIO(
+                ("unknown model; header was Bearer " + secret).encode()))
+        return Resp({"choices": [{"message": {"content": "hallo"}, "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 7, "completion_tokens": 3}})
+
+    monkeypatch.setattr(bc.urllib.request, "urlopen", fake_urlopen)
+    c = bc.BedrockErgoClient()
+    st = c.status()
+    assert st["available"] and "eu-north-1" in st["via"] and "global.amazon.ergo-1.0" in st["via"]
+    res = c.chat("sys", "frage", purpose="code")
+    assert res.text == "hallo" and res.prompt_tokens == 7 and res.model == "bedrock:ergo-1.0"
+    assert all(u.startswith("https://bedrock-runtime.eu-north-1.amazonaws.com/") for u, _, _ in seen)
+    assert all(a == "Bearer " + secret for _, a, _ in seen)
+    assert secret not in json.dumps(st) and secret not in json.dumps(res.evidence())
+    # Fehlertexte: der Schluessel wird ersetzt, auch wenn der Dienst ihn zurueckspiegelt
+    monkeypatch.setattr(bc, "MODEL_IDS", ("eu.amazon.ergo-1.0",))
+    bad = bc.BedrockErgoClient().status()
+    assert not bad["available"] and secret not in bad["reason"] and "[SCHLUESSEL]" in bad["reason"]
+    # fuer andere lesbare Schluesseldatei: Aufruf verweigert
+    keyfile.chmod(0o644)
+    assert "lesbar" in bc.BedrockErgoClient().status()["reason"]

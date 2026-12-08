@@ -256,8 +256,19 @@ def wait_for_idle_center():
         time.sleep(60)
 
 
+def make_client(model: str):
+    """'bedrock:ergo-1.0' -> separater Entwicklungsadapter (Amazon Bedrock eu-north-1, kein Koordinator,
+    kein JARVIS-Gateway); alles andere wie bisher ueber den Koordinator von Mission Control."""
+    if model.startswith("bedrock:"):
+        from bedrock_ergo_client import BedrockErgoClient
+        return BedrockErgoClient()
+    return ComparisonClient(model)
+
+
 def unload_own(model: str) -> None:
     """After a run, a local comparison model (never the HERMES main model) is unloaded again."""
+    if model.startswith("bedrock:"):
+        return
     client = ComparisonClient(model)
     mc = client._coordinator()
     if not client.is_cloud and model != mc.HERMES_MODELL:
@@ -278,7 +289,7 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
     probe = JarvisProbe()
     probe.start()
     t0 = time.monotonic()
-    p = pl.Pipeline(data_dir, llm=ComparisonClient(model), source_root=ROOT)
+    p = pl.Pipeline(data_dir, llm=make_client(model), source_root=ROOT)
     job = p.new_job(TASKS[task], task)
     try:
         p.run(job["id"])
@@ -345,7 +356,9 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
                                           else "nicht_pruefungsreif"),
         "vorlage_an_mission_control": job["status"] == "awaiting_approval",
         "dauer_gesamt_s": round(wall),
-        "jarvis_unterbrechungen": sum(c["jarvis_interruptions"] for c in calls),
+        # getrennt erfasst: Warteschlange, Modell-Rechenzeit, Modell-Wartezeit, Sandbox, Pruefung, Finalisierung, Rest
+        "zeiten": job.get("zeiten") or {},
+        "jarvis_unterbrechungen": sum(c.get("jarvis_interruptions") or 0 for c in calls),
         "vorher": before,
         "nachher": {"hermes_geladen": loaded(11434), "sprache_geladen": loaded(11436),
                     "mem_available_gb": mem_available_gb()},
@@ -413,7 +426,7 @@ def main():
     tasks = rest[rest.index("--tasks") + 1:rest.index("--models")]
     models = rest[rest.index("--models") + 1:]
     assert all(t in TASKS for t in tasks), "unbekannter Auftrag"
-    LOCAL_COMPARISON_MODELS.update(m for m in models if not m.endswith(":cloud"))
+    LOCAL_COMPARISON_MODELS.update(m for m in models if not m.endswith(":cloud") and not m.startswith("bedrock:"))
     out_dir.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "-C", str(ROOT), "log", "-1", "--format=%h"],
                             capture_output=True, text=True).stdout.strip()
