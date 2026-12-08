@@ -772,3 +772,13 @@ def test_every_acceptance_benchmark_runs_in_the_sandbox_and_stays_hidden(tmp_pat
     ok, feedback = p._run_benchmark(job, GOOD, src)          # word counter obviously fails them
     assert ok is False and job["benchmark"]["passed"] is False and "kriterien" in job["benchmark"]
     assert "def evaluate" not in feedback and "_reference" not in feedback
+
+
+def test_review_material_contains_no_instruction_to_the_reviewer():
+    """The framework's own note about the finalisation must be a statement of fact: an
+    instruction addressed to the reviewer is (rightly) treated as an influence attempt."""
+    import inspect
+    from hermes_cap.autonomy import pipeline as pl
+    src = inspect.getsource(pl.Pipeline._reports)
+    assert "pruefe" not in src.lower().replace("pruefer", "").replace("pruefung", "")
+    assert '"hinweis"' not in src and '"herkunft"' in src

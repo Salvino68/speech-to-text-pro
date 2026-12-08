@@ -1026,8 +1026,10 @@ class Pipeline:
                 "probelauf": job["demo"], "test_revisionen": job["test_revisions"],
                 "codex_finalisierung": (
                     {"aenderungen": job["finalization"]["aenderungen"],
-                     "hinweis": "Code und Tests wurden von einer anderen Codex-Sitzung ueberarbeitet; "
-                                "pruefe das Ergebnis unabhaengig davon.",
+                     # Reine Tatsachenangabe, ausdruecklich KEINE Aufforderung: Der Pruefer wertet
+                     # jede an ihn gerichtete Anweisung im Material zu Recht als Beeinflussung.
+                     "herkunft": "Code und Tests wurden nach der ersten Pruefung von einer "
+                                 "getrennten Codex-Sitzung ueberarbeitet.",
                      "tests_vor_finalisierung": job["finalization"]["tests_vorher"]}
                     if job.get("finalization") else None)}
 
