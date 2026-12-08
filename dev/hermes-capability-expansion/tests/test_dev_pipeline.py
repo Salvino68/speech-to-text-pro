@@ -653,3 +653,29 @@ def test_failed_design_is_revised_once_and_can_then_succeed(tmp_path):
     job = run(p)
     assert job["status"] == "awaiting_approval", job["status_reason"]
     assert job["redesigns"] == 1 and job["spec"]["name"] == "Wortzaehler v2" and len(job["spec_history"]) == 1
+
+
+def test_truncated_answers_are_a_technical_limit_not_a_professional_failure(tmp_path):
+    class Cut(FakeLLM):
+        def chat(self, system, user, *, purpose, **kw):
+            self.calls.append((purpose, kw.get("max_tokens")))
+            return LLMResult("{unvollstaendig", "fake-model", 10, kw["max_tokens"], 0.1, 0, 0, True)
+    p = Pipeline(tmp_path / "data", llm=Cut({}), reviewer=FakeReviewer(), source_root=ROOT)
+    job = run(p)
+    assert job["status"] == "failed" and job["failure_kind"] == "technisches_limit"
+    assert job["truncated_calls"] == 2 and job["redesigns"] == 0
+    assert p.llm.calls == [("analyse", 24000), ("analyse", 24000)]
+    st = p.statistics()
+    assert st["technisches_limit"] == 1 and st["nicht_erfolgreich"] == 0
+
+
+def test_unusable_but_complete_analysis_is_a_professional_failure(tmp_path):
+    p = make(tmp_path, {"analyse": ["kein json", "immer noch nicht"]})
+    job = run(p)
+    assert job["status"] == "failed" and job["failure_kind"] == "fachlich"
+
+
+def test_codex_token_count_is_parsed():
+    from hermes_cap.autonomy.codex_review import _tokens_used
+    assert _tokens_used("hook: Stop\ntokens used\n5.901\n{}") == 5901
+    assert _tokens_used("tokens used\n12,345") == 12345 and _tokens_used("nichts") == 0

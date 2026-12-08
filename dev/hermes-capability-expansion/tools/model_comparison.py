@@ -218,24 +218,61 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
     job = p.jobs.get(job["id"])
     calls = job["model"]["calls"]
     b = job.get("benchmark") or {}
+    mr = job.get("model_result") or {}
+    fz = job.get("finalization")
+    reached_review = bool(mr)
+    # benchmark numbers of the MODEL's own code: from model_result if a review happened,
+    # otherwise the last benchmark the model's code produced (if it got that far)
+    alone_p = mr.get("precision") if reached_review else b.get("precision")
+    alone_r = mr.get("recall_grosse_spitzen") if reached_review else b.get("recall_grosse_spitzen")
+    alone_bench = mr.get("benchmark_bestanden") if reached_review else bool(b.get("passed"))
+    t_model_done = None
+    if reached_review and mr.get("zeit"):
+        t_model_done = round((datetime.fromisoformat(mr["zeit"].replace("Z", "+00:00"))
+                              - datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))).total_seconds())
     return {
         "model": model, "run": idx, "phase": phase, "framework_commit": commit, "started": start_iso,
         "parallel_zum_dienst": not exclusive,
         "status": job["status"], "status_reason": job["status_reason"][:400],
-        "erfolg_pipeline": job["status"] == "awaiting_approval",
-        "benchmark_bestanden": bool(b.get("passed")),
-        "precision": b.get("precision"), "recall_grosse_spitzen": b.get("recall_grosse_spitzen"),
-        "falsch_positiv": b.get("falsch_positiv_gesamt"), "falsch_negativ": b.get("falsch_negativ_gross"),
-        "kontext_spitzen": b.get("kontext_spitzen_erkannt_info"),
-        "kriterien_verletzt": [k for k, v in (b.get("kriterien") or {}).items() if not v],
-        "dauer_gesamt_s": round(wall), "dauer_modell_s": round(sum(c["duration_s"] for c in calls)),
-        "modellanfragen": len(calls),
-        "korrekturversuche": sum(1 for c in calls if c["purpose"] == "reparatur"),
-        "neuentwuerfe": job.get("redesigns", 0), "testkorrekturen": len(job.get("test_revisions") or []),
-        "abgeschnittene_antworten": sum(1 for c in calls if c.get("truncated")),
-        "prompt_tokens": job["model"]["prompt_tokens"], "completion_tokens": job["model"]["completion_tokens"],
+        "fehlerart": job.get("failure_kind"),
+        "technisches_limit": job.get("failure_kind") == "technisches_limit",
+        "abgeschnittene_antworten": job.get("truncated_calls", 0),
+        # ── Phase A: what the model achieved on its own ──
+        "modell_allein": {
+            "pruefungsreif_ohne_codex": job.get("origin") == "modell_eigenstaendig",
+            "eigene_tests_bestanden": bool(job.get("verified")) or reached_review,
+            "benchmark_bestanden": bool(alone_bench),
+            "precision": alone_p, "recall_grosse_spitzen": alone_r,
+            "erste_pruefung_bestanden": mr.get("pruefung_bestanden"),
+            "korrekturversuche": sum(1 for c in calls if c["purpose"] == "reparatur"),
+            "neuentwuerfe": job.get("redesigns", 0),
+            "testkorrekturen_durch_modell": len(job.get("test_revisions") or []),
+            "modellanfragen": len(calls),
+            "dauer_modell_s": round(sum(c["duration_s"] for c in calls)),
+            "dauer_bis_modellergebnis_s": t_model_done,
+            "prompt_tokens": job["model"]["prompt_tokens"],
+            "completion_tokens": job["model"]["completion_tokens"],
+        },
+        # ── Phase B: after the controlled Codex finalisation ──
+        "nach_codex": {
+            "finalisierung_versucht": any(e["type"] in ("FINALISIERT", "FINALISIERUNG_ABGELEHNT",
+                                                        "NICHT_BEHEBBAR", "FINALISIERUNG_FEHLT")
+                                          for e in job["events"]),
+            "finalisierung_gelungen": bool(fz),
+            "benchmark_bestanden": bool(b.get("passed")) if fz else None,
+            "precision": b.get("precision") if fz else None,
+            "recall_grosse_spitzen": b.get("recall_grosse_spitzen") if fz else None,
+            "tests_vorher_nachher": [fz["tests_anzahl_vorher"], fz["tests_anzahl_nachher"]] if fz else None,
+            "abschlusspruefung_bestanden": (job["reviews"][-1]["passed"]
+                                            if fz and len(job.get("reviews") or []) > 1 else None),
+            "codex_aufrufe": job["codex"]["calls"], "codex_tokens": job["codex"]["tokens"],
+            "codex_dauer_s": round(job["codex"]["duration_s"]),
+        },
+        "ergebnis": job.get("origin") or ("technisches_limit" if job.get("failure_kind") == "technisches_limit"
+                                          else "nicht_pruefungsreif"),
+        "vorlage_an_mission_control": job["status"] == "awaiting_approval",
+        "dauer_gesamt_s": round(wall),
         "jarvis_unterbrechungen": sum(c["jarvis_interruptions"] for c in calls),
-        "codex_pruefung": (job.get("review") or {}).get("passed"),
         "vorher": before,
         "nachher": {"hermes_geladen": loaded(11434), "sprache_geladen": loaded(11436),
                     "mem_available_gb": mem_available_gb()},
@@ -244,20 +281,32 @@ def one_run(out_dir: Path, model: str, idx: int, commit: str, phase: str,
     }
 
 
-def rank_key(r: dict) -> tuple:
+def _f1(p, r):
+    p, r = p or 0.0, r or 0.0
+    return round(2 * p * r / (p + r), 3) if p + r else 0.0
+
+
+def rank_alone(r: dict) -> tuple:
     """
-    Ranking fixed BEFORE any run (higher is better), applied to the prescreen run:
-      1. full pipeline success (tests, benchmark and Codex review passed)
-      2. independent benchmark passed
-      3. number of benchmark criteria met (0..7)
-      4. F1 of precision and recall on the benchmark
-      5. shorter total development time
+    Model's OWN development quality (higher is better), fixed before the runs:
+    review-ready without Codex > own benchmark passed > F1 on the benchmark >
+    own tests passed > fewer repair attempts > shorter time. Technical limit
+    overruns are not ranked as professional failures: they sort last but are
+    reported in their own column.
     """
-    p, rc = r.get("precision") or 0.0, r.get("recall_grosse_spitzen") or 0.0
-    f1 = 2 * p * rc / (p + rc) if p + rc else 0.0
-    met = 7 - len(r["kriterien_verletzt"]) if r.get("precision") is not None else 0
-    return (bool(r.get("erfolg_pipeline")), bool(r.get("benchmark_bestanden")), met,
-            round(f1, 3), -(r.get("dauer_gesamt_s") or 10 ** 9))
+    a = r.get("modell_allein") or {}
+    return (bool(a.get("pruefungsreif_ohne_codex")), bool(a.get("benchmark_bestanden")),
+            _f1(a.get("precision"), a.get("recall_grosse_spitzen")), bool(a.get("eigene_tests_bestanden")),
+            -(a.get("korrekturversuche") or 0), -(r.get("dauer_gesamt_s") or 10 ** 9))
+
+
+def rank_final(r: dict) -> tuple:
+    """Quality of the end result including Codex finalisation (higher is better)."""
+    a, c = r.get("modell_allein") or {}, r.get("nach_codex") or {}
+    p = c.get("precision") if c.get("finalisierung_gelungen") else a.get("precision")
+    rc = c.get("recall_grosse_spitzen") if c.get("finalisierung_gelungen") else a.get("recall_grosse_spitzen")
+    return (bool(r.get("vorlage_an_mission_control")), _f1(p, rc),
+            bool(a.get("pruefungsreif_ohne_codex")), -(r.get("dauer_gesamt_s") or 10 ** 9))
 
 
 def record(out_dir: Path, model: str, idx: int, commit: str, phase: str, exclusive: bool) -> dict:
@@ -266,27 +315,28 @@ def record(out_dir: Path, model: str, idx: int, commit: str, phase: str, exclusi
         res = one_run(out_dir, model, idx, commit, phase, exclusive)
     except Exception as exc:  # noqa: BLE001 - recorded, comparison continues
         res = {"model": model, "run": idx, "phase": phase, "status": "harness_error",
-               "status_reason": f"{type(exc).__name__}: {exc}", "kriterien_verletzt": []}
+               "status_reason": f"{type(exc).__name__}: {exc}", "ergebnis": "messfehler"}
     with open(out_dir / "results.jsonl", "a") as fh:
         fh.write(json.dumps(res, ensure_ascii=False) + "\n")
-    print(f"[{datetime.now():%d. %H:%M:%S}] {model} run {idx}: {res['status']} "
-          f"P={res.get('precision')} R={res.get('recall_grosse_spitzen')} "
-          f"{res.get('dauer_gesamt_s')} s", flush=True)
+    a = res.get("modell_allein") or {}
+    print(f"[{datetime.now():%d. %H:%M:%S}] {model} run {idx}: {res['status']} -> {res.get('ergebnis')} "
+          f"| allein P={a.get('precision')} R={a.get('recall_grosse_spitzen')} | {res.get('dauer_gesamt_s')} s",
+          flush=True)
     return res
 
 
 def main():
     """
-    model_comparison.py <out_dir> <top_n> <extra_runs> --cloud <m>... --local <m>...
+    model_comparison.py <out_dir> --cloud <m>... --local <m>...
 
-    Phase 1a  prescreen, one run per cloud model. Cloud models use no local GPU, so this
-              phase may overlap with the service's own queue (flagged in every result).
-    Phase 1b  prescreen, one run per local model - only while the service is idle.
-    Phase 2   the top_n models by rank_key get extra_runs further runs each, round-robin,
-              only while the service is idle.
+    Prescreen only: one run per model under uniform conditions. Cloud models use no
+    local GPU, so their runs may overlap with the service's own queue (flagged in
+    every result); local models run only while the service is idle.
+    The script ENDS after the prescreen and writes both rankings. It never starts a
+    main comparison by itself - that is a separate, explicitly started step.
     """
-    out_dir, top_n, extra = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-    rest = sys.argv[4:]
+    out_dir = Path(sys.argv[1])
+    rest = sys.argv[2:]
     cloud = rest[rest.index("--cloud") + 1:rest.index("--local")]
     local = rest[rest.index("--local") + 1:]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -294,17 +344,17 @@ def main():
                             capture_output=True, text=True).stdout.strip()
     pre = [record(out_dir, m, 1, commit, "vorauswahl", exclusive=False) for m in cloud]
     pre += [record(out_dir, m, 1, commit, "vorauswahl", exclusive=True) for m in local]
-    ranked = sorted(pre, key=rank_key, reverse=True)
-    top = [r["model"] for r in ranked[:top_n]]
     (out_dir / "vorauswahl.json").write_text(json.dumps({
-        "rangfolge": [{"model": r["model"], "rang_schluessel": list(rank_key(r)),
-                       "status": r["status"]} for r in ranked],
-        "ausgewaehlt": top}, ensure_ascii=False, indent=1))
-    print("VORAUSWAHL:", top, flush=True)
-    for idx in range(2, 2 + extra):
-        for m in top:
-            record(out_dir, m, idx, commit, "hauptvergleich", exclusive=True)
-    print("FERTIG", flush=True)
+        "framework_commit": commit,
+        "rangfolge_modell_allein": [
+            {"model": r["model"], "schluessel": list(rank_alone(r)), "ergebnis": r.get("ergebnis")}
+            for r in sorted(pre, key=rank_alone, reverse=True)],
+        "rangfolge_nach_codex": [
+            {"model": r["model"], "schluessel": list(rank_final(r)), "ergebnis": r.get("ergebnis")}
+            for r in sorted(pre, key=rank_final, reverse=True)],
+        "technische_limitueberschreitungen": [r["model"] for r in pre if r.get("technisches_limit")],
+    }, ensure_ascii=False, indent=1))
+    print("VORAUSWAHL FERTIG - kein automatischer Hauptvergleich", flush=True)
 
 
 if __name__ == "__main__":

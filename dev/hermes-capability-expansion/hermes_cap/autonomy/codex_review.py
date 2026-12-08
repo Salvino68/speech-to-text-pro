@@ -21,6 +21,7 @@ Control — an absent review never counts as a passed review.
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -84,6 +85,15 @@ def _material(requirement: str, spec: dict, code: str, tests: str, reports: dict
         ("berichte.json", json.dumps(reports, ensure_ascii=False, indent=1, default=str)),
     ]
     return "\n".join(f"===== BEGINN MATERIAL {n} =====\n{c}\n===== ENDE MATERIAL {n} =====" for n, c in parts)
+
+
+def _tokens_used(output: str) -> int:
+    """Token count the Codex CLI prints after 'tokens used' (e.g. '5.901' or '5,901')."""
+    m = re.findall(r"tokens used\s*\n?\s*([\d.,]+)", output)
+    if not m:
+        return 0
+    digits = re.sub(r"\D", "", m[-1])
+    return int(digits) if digits else 0
 
 
 def _valid_verdict(v) -> bool:
@@ -172,6 +182,7 @@ class CodexReviewer:
             or str(Path.home() / ".local/bin/codex")
         )
         self.timeout_s = timeout_s
+        self.last_tokens = 0
 
     def available(self) -> bool:
         return bool(self.binary) and os.access(self.binary, os.X_OK)
@@ -209,6 +220,7 @@ class CodexReviewer:
 
     def _run_codex(self, prompt: str, schema: dict, timeout_s: int) -> tuple:
         """One text-only Codex call in the capsule. Returns (answer_dict|None, error)."""
+        self.last_tokens = 0
         if not self.available():
             return None, f"Codex CLI nicht gefunden ({self.binary})"
         workdir = tempfile.mkdtemp(prefix="hermes_codex_")
@@ -224,6 +236,7 @@ class CodexReviewer:
                 return None, f"Codex nach {timeout_s} s abgebrochen"
             except OSError as exc:
                 return None, f"Codex nicht startbar: {exc}"
+            self.last_tokens = _tokens_used(proc.stdout + "\n" + proc.stderr)
             answer_file = w / "antwort.json"
             if proc.returncode != 0 or not answer_file.exists():
                 return None, (f"Codex lieferte kein Ergebnis (Exit-Code {proc.returncode}): "
@@ -246,6 +259,7 @@ class CodexReviewer:
         prompt = _PROMPT + "\n" + _material(requirement, spec, code, tests, reports)
         verdict, error = self._run_codex(prompt, _SCHEMA, self.timeout_s)
         out["duration_s"] = round(time.monotonic() - started, 1)
+        out["codex_tokens"] = self.last_tokens
         if verdict is None:
             out["error"] = error
             return out
@@ -285,6 +299,7 @@ class CodexReviewer:
                        + feedback + "\n===== ENDE MATERIAL fehlerbericht_deines_vorigen_versuchs =====")
         result, error = self._run_codex(prompt, _FINALIZE_SCHEMA, self.timeout_s)
         out["duration_s"] = round(time.monotonic() - started, 1)
+        out["codex_tokens"] = self.last_tokens
         if result is None:
             out["error"] = error
             return out

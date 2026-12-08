@@ -159,7 +159,7 @@ function renderList(){
   var box = $("joblist"); box.textContent = "";
   if (S.job) { box.appendChild(el("p", {}, [el("button", {class:"link", text:"← Alle Entwicklungen", onclick:function(){ S.job = null; $("detail").textContent = ""; renderList(); }})])); return; }
   if (S.stats) box.appendChild(el("div", {class:"card small"}, [el("b",{text:"Bilanz: "}),
-    S.stats.modell_eigenstaendig.length + " vom Modell eigenständig entwickelt · " + S.stats.codex_finalisiert.length + " erst durch Codex finalisiert · " + S.stats.nicht_erfolgreich + " nicht erfolgreich · " + S.stats.blockiert_oder_abgedeckt + " blockiert/abgedeckt"]));
+    S.stats.modell_eigenstaendig.length + " vom Modell eigenständig entwickelt · " + S.stats.codex_finalisiert.length + " erst durch Codex finalisiert · " + S.stats.nicht_erfolgreich + " fachlich nicht erfolgreich · " + S.stats.technisches_limit + " technisches Limit · " + S.stats.blockiert_oder_abgedeckt + " blockiert/abgedeckt"]));
   if (!S.jobs.length) { box.appendChild(el("div", {class:"card muted", text:"Noch keine Entwicklungsaufträge."})); return; }
   S.jobs.forEach(function(j){
     var st = ST[j.status] || ["info", j.status, ""];

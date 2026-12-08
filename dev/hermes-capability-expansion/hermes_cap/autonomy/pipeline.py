@@ -63,6 +63,7 @@ MAX_REDESIGNS = 1             # times the model may revise its own design after 
 MAX_TEST_REGENERATIONS = 2   # attempts to obtain non-vacuous tests
 MAX_TEST_REVISIONS = 2       # times the model may correct a test during repair
 MAX_FINALIZE_ATTEMPTS = 2    # Codex finalisation attempts (second one gets the sandbox failure report)
+ANALYSE_MAX_TOKENS = 24000   # output budget of the analysis (reasoning shares this budget)
 MIN_TESTS = 6
 CATEGORIES = ("normalfall", "grenzfall", "negativfall", "fehlerfall")
 
@@ -98,6 +99,14 @@ class _Covered(Blocked):
 
 class Failed(Exception):
     """Development was attempted and did not reach the required quality."""
+
+
+class TechnicalLimit(Failed):
+    """
+    No usable answer because the model's answers were cut off at the token
+    limit. This is a technical limit of the run, not a judgement on the
+    model's professional quality, and is recorded separately.
+    """
 
 
 def _now() -> str:
@@ -392,6 +401,7 @@ class Pipeline:
         call = {"purpose": purpose, "title": title, **res.evidence()}
         job["model"]["name"] = res.model
         job["model"]["calls"].append(call)
+        job["truncated_calls"] += int(res.truncated)
         job["model"]["completion_tokens"] += res.completion_tokens
         job["model"]["prompt_tokens"] += res.prompt_tokens
         self._event(job, "MODELL", f"Modellantwort: {title}",
@@ -422,8 +432,9 @@ class Pipeline:
             "security_check": None, "benchmark": None, "demo": None,
             "verified": False, "rounds": 0, "test_revisions": [], "redesigns": 0,
             "last_failure": "", "spec_history": [],
+            "truncated_calls": 0, "failure_kind": None,
             "review": None, "reviews": [], "model_result": None, "finalization": None,
-            "origin": None, "manifest": None, "manifest_hash": None,
+            "origin": None, "codex": {"calls": 0, "tokens": 0, "duration_s": 0}, "manifest": None, "manifest_hash": None,
             "artifacts": None,
             "approval": {"state": "keine", "verified": False, "detail":
                          "Noch nicht zur Freigabe vorgelegt."},
@@ -452,7 +463,11 @@ class Pipeline:
                 self._finish(job, "covered", str(exc))
             except Blocked as exc:
                 self._finish(job, "blocked", str(exc))
+            except TechnicalLimit as exc:
+                job["failure_kind"] = "technisches_limit"
+                self._finish(job, "failed", str(exc))
             except Failed as exc:
+                job["failure_kind"] = "fachlich"
                 self._finish(job, "failed", str(exc))
             except SandboxRequired as exc:
                 self._finish(job, "blocked", f"Sandbox nicht verfuegbar: {exc}")
@@ -469,7 +484,11 @@ class Pipeline:
                         "awaiting_approval": "Wartet auf Freigabe durch Mission Control",
                         "approved": "Von Mission Control freigegeben"}.get(status, status)
         job["stage_since"] = _now()
-        titles = {"blocked": "Entwicklung blockiert", "failed": "Entwicklung fehlgeschlagen",
+        if status == "review_failed":
+            job["failure_kind"] = "fachlich"
+        titles = {"blocked": "Entwicklung blockiert",
+                  "failed": ("Technische Limitueberschreitung" if job.get("failure_kind") == "technisches_limit"
+                             else "Entwicklung fehlgeschlagen"),
                   "review_failed": "Nicht an Mission Control uebergeben",
                   "covered": "Keine Entwicklung noetig",
                   "awaiting_approval": "Mission Control zur Freigabe vorgelegt"}
@@ -516,6 +535,8 @@ class Pipeline:
                 tests = self._write_tests(job, requirement, spec)
                 code, tests = self._verify_loop(job, requirement, spec, code, tests, bench_source)
                 break
+            except TechnicalLimit:
+                raise
             except Failed as exc:
                 if job["redesigns"] >= MAX_REDESIGNS:
                     raise
@@ -540,9 +561,10 @@ class Pipeline:
             f"BEKANNTE SCHNITTSTELLEN (MCP/CLI, nur zur Einordnung):\n{', '.join(interfaces)}"
         )
         spec = None
+        cut = []
         for attempt in (1, 2):
             res = self._ask(job, "analyse", "Anforderung verstehen und Loesung entwerfen",
-                            _SYS_ANALYSE, user, json_format=True, max_tokens=6000)
+                            _SYS_ANALYSE, user, json_format=True, max_tokens=ANALYSE_MAX_TOKENS)
             spec = extract_json(res.text)
             known = {c["id"] for c in existing}
             if isinstance(spec, dict) and spec.get("abgedeckt_durch") in known \
@@ -554,9 +576,14 @@ class Pipeline:
             if not problem:
                 break
             self._event(job, "ANALYSE_UNGUELTIG", "Analyse des Modells nicht verwertbar", problem)
+            cut.append(res.truncated)
             spec = None
             user += f"\n\nDeine vorige Antwort war nicht verwertbar: {problem}. Antworte nur mit dem JSON-Objekt."
         if spec is None:
+            if cut and all(cut):
+                raise TechnicalLimit("Technische Limitueberschreitung: Alle Analyse-Antworten des Modells "
+                                     f"wurden am Token-Limit ({ANALYSE_MAX_TOKENS}) abgeschnitten. "
+                                     "Keine fachliche Bewertung moeglich.")
             raise Failed("Das Modell hat keine verwertbare Anforderungsanalyse geliefert.")
         job["spec"] = spec
         self._event(job, "VERSTANDEN", "Anforderung verstanden", spec["verstaendnis"])
@@ -593,7 +620,7 @@ class Pipeline:
         )
         for attempt in (1, 2):
             res = self._ask(job, "neuentwurf", "Loesungsentwurf ueberarbeiten", _SYS_ANALYSE, user,
-                            json_format=True, max_tokens=8000)
+                            json_format=True, max_tokens=ANALYSE_MAX_TOKENS)
             spec = extract_json(res.text)
             if isinstance(spec, dict):
                 spec["abgedeckt_durch"] = None
@@ -657,6 +684,7 @@ class Pipeline:
     def _write_code(self, job: dict, requirement: str, spec: dict) -> str:
         user = self._spec_text(requirement, spec)
         problem = ""
+        cut = []
         for attempt in (1, 2, 3):
             res = self._ask(job, "code", "Programmcode schreiben", _SYS_CODE,
                             user + (f"\n\nDein voriger Versuch wurde abgelehnt: {problem}" if problem else ""),
@@ -666,6 +694,10 @@ class Pipeline:
                 self._set_code(job, code, "Erster Entwurf des Modells")
                 return code
             self._event(job, "CODE_ABGELEHNT", "Generierter Code abgelehnt", problem)
+            cut.append(res.truncated)
+        if all(cut):
+            raise TechnicalLimit("Technische Limitueberschreitung: Alle Code-Antworten des Modells wurden "
+                                 "am Token-Limit abgeschnitten. Keine fachliche Bewertung moeglich.")
         raise Failed(f"Das Modell hat keinen zulaessigen Code geliefert: {problem}")
 
     def _set_code(self, job: dict, code: str, note: str) -> None:
@@ -739,6 +771,7 @@ class Pipeline:
     def _write_tests(self, job: dict, requirement: str, spec: dict) -> str:
         user = self._spec_text(requirement, spec)
         problem = ""
+        cut = []
         for attempt in range(1, MAX_TEST_REGENERATIONS + 2):
             res = self._ask(job, "tests", "Unabhaengige Tests schreiben (ohne Kenntnis des Codes)",
                             _SYS_TESTS,
@@ -754,6 +787,10 @@ class Pipeline:
                             + " · Aussagekraft belegt: alle Tests scheitern gegen eine Leerimplementierung")
                 return tests
             self._event(job, "TESTS_ABGELEHNT", "Testdatei abgelehnt", problem)
+            cut.append(res.truncated)
+        if all(cut):
+            raise TechnicalLimit("Technische Limitueberschreitung: Alle Test-Antworten des Modells wurden "
+                                 "am Token-Limit abgeschnitten. Keine fachliche Bewertung moeglich.")
         raise Failed(f"Das Modell hat keine aussagekraeftigen Tests geliefert: {problem}")
 
     def _run_tests(self, job: dict, code: str, tests: str) -> tuple:
@@ -1000,6 +1037,9 @@ class Pipeline:
         review["code_sha256"] = job["code_sha256"]
         review["time"] = _now()
         review["label"] = label
+        job["codex"]["calls"] += 1
+        job["codex"]["tokens"] += review.get("codex_tokens") or 0
+        job["codex"]["duration_s"] += review.get("duration_s") or 0
         job["review"] = review
         job["reviews"].append(review)
         self._audit("codex_review", job, "passed" if review["passed"] else "not_passed",
@@ -1029,6 +1069,9 @@ class Pipeline:
             "modell": job["model"]["name"], "version": job["version"],
             "code_sha256": job["code_sha256"], "tests_bestanden": job["test_report"].get("passed"),
             "benchmark_bestanden": (job["benchmark"] or {}).get("passed") if job["benchmark"] else None,
+            "precision": (job["benchmark"] or {}).get("precision"),
+            "recall_grosse_spitzen": (job["benchmark"] or {}).get("recall_grosse_spitzen"),
+            "codezeilen": job["security_check"]["lines"], "zeit": _now(),
             "pruefung_bestanden": review["passed"],
         }
         if review["passed"]:
@@ -1069,6 +1112,9 @@ class Pipeline:
             self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
             fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
                                          self._reports(job), feedback)
+            job["codex"]["calls"] += 1
+            job["codex"]["tokens"] += fin.get("codex_tokens") or 0
+            job["codex"]["duration_s"] += fin.get("duration_s") or 0
             self._audit("codex_finalize", job, "answer" if fin["available"] else "unavailable",
                         {"attempt": attempt, "error": fin["error"][:300]})
             if not fin["available"]:
@@ -1150,11 +1196,13 @@ class Pipeline:
     def statistics(self) -> dict:
         """Separate record: developed by the model alone vs. only through Codex finalisation."""
         out = {"modell_eigenstaendig": [], "codex_finalisiert": [], "nicht_erfolgreich": 0,
-               "blockiert_oder_abgedeckt": 0, "in_arbeit": 0}
+               "technisches_limit": 0, "blockiert_oder_abgedeckt": 0, "in_arbeit": 0}
         for j in self.jobs.list():
             if j["status"] in ("awaiting_approval", "approved") and j.get("origin") in out:
                 out[j["origin"]].append({"job": j["id"], "cap_id": j["cap_id"], "version": j["version"],
                                          "modell": j["model"]["name"]})
+            elif j["status"] == "failed" and j.get("failure_kind") == "technisches_limit":
+                out["technisches_limit"] += 1
             elif j["status"] in ("failed", "review_failed"):
                 out["nicht_erfolgreich"] += 1
             elif j["status"] in ("blocked", "covered"):
