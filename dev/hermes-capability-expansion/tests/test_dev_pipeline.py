@@ -969,3 +969,57 @@ def test_ha_history_benchmark_accepts_reference_and_rejects_wrong_solutions():
     assert not b.evaluate(no_window)["kriterien"]["K2_zeitfenster_halboffen"]
     # the benchmark data is synthetic and the contract tells the developer nothing about it
     assert "sensor.wohnzimmer" not in b.CONTRACT
+
+
+# ── Befundkorrektur durch das Entwicklermodell, Vorabpruefung der Freigabevoraussetzungen ─────────
+
+def _fix_answer(code=FIXED, tests=MORE_TESTS):
+    return "AENDERUNG: Grenzfall abgefangen\n" + block(code) + "\n" + block(tests)
+
+
+@needs_bwrap
+def test_developer_model_fixes_review_findings_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_CAP_ENTWICKLER_KORREKTUR", "1")
+    rv = FakeReviewer(verdicts=("nicht_bestanden", "bestanden"))
+    p = make(tmp_path, dict(HAPPY, befundkorrektur=[_fix_answer()]), reviewer=rv)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert job["origin"] == "modell_nach_befund_korrigiert" and job["version"] == "0.2.0"
+    assert job["finalization"]["durch"] == "Entwicklermodell" and rv.finalize_inputs == []   # Codex nicht noetig
+    assert job["code"] == FIXED and len(job["test_report"]["tests"]) == 8
+    assert rv.review_inputs[1]["code"] == FIXED                    # separate Abschlusspruefung sieht den Endstand
+    assert "falsch" in [c for c in p.llm.calls if c[0] == "befundkorrektur"][0][1]   # Befunde gingen ans Modell
+    assert len(p.statistics()["modell_nach_befund_korrigiert"]) == 1
+
+
+@needs_bwrap
+def test_developer_fix_may_not_weaken_tests_and_codex_follows(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_CAP_ENTWICKLER_KORREKTUR", "1")
+    fewer = TESTS.replace('"test_g": "fehlerfall"}', '}').split("def test_g")[0]
+    rv = FakeReviewer(verdicts=("nicht_bestanden", "bestanden"),
+                      finalize_results=[{"capability_py": FIXED, "tests_py": MORE_TESTS}])
+    p = make(tmp_path, dict(HAPPY, befundkorrektur=[_fix_answer(tests=fewer), "kein Code"]), reviewer=rv)
+    job = run(p)
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    assert job["origin"] == "codex_finalisiert"                    # Modellkorrektur verworfen, regulaerer Weg
+    assert any(e["type"] == "MODELLKORREKTUR_GESCHEITERT" for e in job["events"])
+
+
+@needs_bwrap
+def test_missing_approval_prerequisites_are_detected_before_development(tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_MC_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("HERMES_MC_PUBLIC_KEY_FILE", raising=False)
+    p = make(tmp_path, HAPPY)
+    ok, missing = p.freigabe_bereit()
+    assert not ok and "Ed25519" in missing[0]
+    job = run(p)
+    assert job["events"][1]["type"] == "FREIGABEVORAUSSETZUNG_FEHLT"       # direkt nach START
+    assert job["status"] == "awaiting_approval" and "nicht moeglich" in job["approval"]["detail"]
+    monkeypatch.setenv("HERMES_CAP_FREIGABE_VORAB", "streng")
+    p2 = make(tmp_path / "streng", HAPPY)
+    job2 = run(p2)
+    assert job2["status"] == "blocked" and p2.llm.calls == []               # kein Modellaufruf, keine Kosten
+    monkeypatch.setenv("HERMES_MC_PUBLIC_KEY", "ab" * 32)
+    p3 = make(tmp_path / "bereit", HAPPY)
+    assert p3.freigabe_bereit() == (True, [])
+    assert run(p3)["status"] == "awaiting_approval"

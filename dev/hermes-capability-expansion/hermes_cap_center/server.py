@@ -68,6 +68,8 @@ def system_status() -> dict:
         "sandbox_available": _pipeline.sandbox.available(),
         "codex_available": _pipeline.reviewer.available(),
         "mc_public_key_configured": _pipeline.mc_public_key() is not None,
+        "freigabe_bereit": _pipeline.freigabe_bereit()[0],
+        "freigabe_fehlend": _pipeline.freigabe_bereit()[1],
         "audit_chain_ok": ok, "audit_broken_at": broken_at,
         "data_dir": str(DATA_DIR),
         "benchmarks": sorted(BENCHMARKS),

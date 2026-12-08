@@ -286,6 +286,20 @@ GRUND: <ein bis drei Saetze zur Ursache>
 danach genau ein ```python-Block mit der VOLLSTAENDIGEN korrigierten Datei (Code- oder Testdatei)."""
 
 
+_SYS_BEFUND = """Du bist Softwareentwickler der HERMES Capability Expansion. Deine Faehigkeit hat alle
+Sandbox-Tests bestanden, aber die unabhaengige Pruefung hat Befunde gemeldet. Du erhaeltst Anforderung,
+Spezifikation, aktuellen Code, die Tests und die Befunde.
+
+Behebe JEDEN Befund im Code - kleinste ausreichende Aenderung, keine ungeforderten neuen Regeln, gueltige
+Eingaben nicht einschraenken. Ergaenze die Testdatei um mindestens einen Test je Befund (Grenzfaelle),
+der den Fehler vorher aufgedeckt haette. Bestehende Tests bleiben vollstaendig erhalten und werden nicht
+abgeschwaecht; Format und Kategorien der Testdatei bleiben unveraendert.
+
+""" + _FRAME + """
+
+Antwortformat (exakt): zuerst eine Zeile je Aenderung, beginnend mit "AENDERUNG: ". Danach genau ZWEI
+```python-Bloecke: zuerst die VOLLSTAENDIGE korrigierte Faehigkeit, dann die VOLLSTAENDIGE Testdatei."""
+
 # ── Job store ────────────────────────────────────────────────────────────────
 
 class JobStore:
@@ -364,6 +378,9 @@ class Pipeline:
             env_parallel = 1
         self.parallel = max(1, min(8, parallel if parallel is not None else env_parallel))
         self._slots = threading.BoundedSemaphore(self.parallel)
+        # Befunde der unabhaengigen Pruefung zuerst vom Entwicklermodell selbst beheben lassen (danach
+        # gelten dieselben unveraenderlichen Pruefungen und eine separate Abschlusspruefung).
+        self.entwickler_korrektur = os.environ.get("HERMES_CAP_ENTWICKLER_KORREKTUR", "") == "1"
         self._job_lock = threading.RLock()      # ein Auftrag kann zwei Modellanfragen gleichzeitig stellen
         self._git_lock = threading.Lock()
         self._approve_lock = threading.Lock()
@@ -515,6 +532,17 @@ class Pipeline:
             self._zeit(job, "warteschlange_s", time.monotonic() - waited)
             job["status"] = "running"
             self._event(job, "START", "Auftrag angenommen", job["description"])
+            bereit, fehlend = self.freigabe_bereit()
+            job["freigabe_voraussetzungen"] = {"bereit": bereit, "fehlend": fehlend, "zeit": _now()}
+            if not bereit:
+                self._event(job, "FREIGABEVORAUSSETZUNG_FEHLT",
+                            "Freigabevoraussetzungen unvollstaendig (vor Entwicklungsbeginn erkannt)",
+                            "; ".join(fehlend) + ". Das Ergebnis koennte Mission Control vorgelegt, "
+                            "aber so nicht freigegeben werden.")
+                if os.environ.get("HERMES_CAP_FREIGABE_VORAB", "") == "streng":
+                    self._finish(job, "blocked", "Freigabevoraussetzungen fehlen - Auftrag nicht begonnen "
+                                 "(HERMES_CAP_FREIGABE_VORAB=streng): " + "; ".join(fehlend))
+                    return job
             self._audit("job_started", job, "started", {"description": job["description"][:500]})
             try:
                 self._develop(job)
@@ -1201,6 +1229,18 @@ class Pipeline:
                                 "Der Pruefer hat Sicherheitsbedenken gemeldet: "
                                 + "; ".join(v["sicherheitsbedenken"]) + " Bei Sicherheitsbedenken "
                                 "findet keine Finalisierung statt. Die Faehigkeit bleibt Entwurf.")
+        if self.entwickler_korrektur:
+            if self._finalize(job, requirement, spec, bench_source, v, durch="Entwicklermodell"):
+                final = self._codex_review(job, requirement, spec, "Abschlusspruefung der Modellkorrektur")
+                if final["passed"]:
+                    job["origin"] = "modell_nach_befund_korrigiert"
+                    return self._submit(job)
+                v = final["verdict"]
+                if v.get("sicherheitsbedenken"):
+                    self._write_artifacts(job)
+                    return self._finish(job, "review_failed",
+                                        "Der Pruefer hat nach der Modellkorrektur Sicherheitsbedenken gemeldet: "
+                                        + "; ".join(v["sicherheitsbedenken"]) + " Die Faehigkeit bleibt Entwurf.")
         if not self._finalize(job, requirement, spec, bench_source, v):
             return
         final = self._codex_review(job, requirement, spec, "Separate Abschlusspruefung")
@@ -1213,7 +1253,37 @@ class Pipeline:
         job["origin"] = "codex_finalisiert"
         self._submit(job)
 
-    def _finalize(self, job: dict, requirement: str, spec: dict, bench_source, verdict: dict) -> bool:
+    def _developer_fix(self, job, requirement, spec, code, tests, verdict, feedback) -> dict:
+        """The developer model corrects review findings itself. Same result shape as reviewer.finalize()."""
+        out = {"available": False, "result": None, "error": "", "duration_s": 0, "codex_tokens": 0}
+        user = (self._spec_text(requirement, spec)
+                + "\n\n===== AKTUELLER CODE =====\n```python\n" + code + "```"
+                + "\n\n===== TESTDATEI =====\n```python\n" + tests + "```"
+                + "\n\n===== BEFUNDE DER UNABHAENGIGEN PRUEFUNG =====\n"
+                + json.dumps({k: verdict.get(k) for k in ("begruendung", "befunde")}, ensure_ascii=False, indent=1)
+                + (f"\n\n===== FEHLERBERICHT DEINES VORIGEN VERSUCHS =====\n{feedback}" if feedback else ""))
+        try:
+            res = self._ask(job, "befundkorrektur", "Pruefbefunde beheben und Tests ergaenzen", _SYS_BEFUND,
+                            user, max_tokens=32000, think=True)
+        except Blocked as exc:
+            out["error"] = str(exc)
+            return out
+        out["duration_s"] = round(res.duration_s or 0, 1)
+        blocks = re.findall(r"```(?:python|py)[ \t]*\n(.*?)```", res.text, re.S)
+        if len(blocks) != 2:
+            out["error"] = ("Antwort enthielt nicht genau zwei Python-Bloecke"
+                            + (" (am Token-Limit abgeschnitten)" if res.truncated else ""))
+            return out
+        changes = [z.split(":", 1)[1].strip() for z in res.text.splitlines() if z.startswith("AENDERUNG:")]
+        out["available"] = True
+        out["result"] = {"nicht_behebbar": False, "begruendung": "Korrektur durch das Entwicklermodell",
+                         "capability_py": blocks[0], "tests_py": blocks[1],
+                         "aenderungen": changes or ["(keine Aenderungsliste angegeben)"],
+                         "dokumentation_md": "", "eingabeformat": "", "ausgabeformat": ""}
+        return out
+
+    def _finalize(self, job: dict, requirement: str, spec: dict, bench_source, verdict: dict,
+                  durch: str = "Codex") -> bool:
         """
         Codex corrects code, extends tests and writes documentation (text only, in
         its capsule). The pipeline then applies the SAME immutable gates as for
@@ -1225,22 +1295,33 @@ class Pipeline:
         bench_before = job["benchmark"]
         n_before = len(read_test_categories(tests_before)[0])
         feedback, problem = "", ""
+        was = "Codex-Finalisierung" if durch == "Codex" else "Modellkorrektur"
         for attempt in range(1, MAX_FINALIZE_ATTEMPTS + 1):
-            self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
-            fin_started = time.monotonic()
-            fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
-                                         self._reports(job), feedback)
-            self._zeit(job, "finalisierung_s", time.monotonic() - fin_started)
-            job["codex"]["calls"] += 1
-            job["codex"]["tokens"] += fin.get("codex_tokens") or 0
-            job["codex"]["duration_s"] += fin.get("duration_s") or 0
-            self._audit("codex_finalize", job, "answer" if fin["available"] else "unavailable",
-                        {"attempt": attempt, "error": fin["error"][:300]})
-            if not fin["available"]:
-                problem = f"Codex-Finalisierung nicht verfuegbar: {fin['error']}"
-                self._event(job, "FINALISIERUNG_FEHLT", "Codex-Finalisierung nicht verfuegbar", fin["error"])
-                break
-            r = fin["result"]
+            if durch != "Codex":
+                self._stage(job, f"Korrektur der Pruefbefunde durch das Entwicklermodell (Versuch {attempt})")
+                fin = self._developer_fix(job, requirement, spec, code_before, tests_before, verdict, feedback)
+                if not fin["available"]:
+                    feedback = problem = fin["error"]
+                    self._event(job, "MODELLKORREKTUR_ABGELEHNT",
+                                f"Modellkorrektur abgelehnt (Versuch {attempt})", problem)
+                    continue
+                r = fin["result"]
+            else:
+                self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
+                fin_started = time.monotonic()
+                fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
+                                             self._reports(job), feedback)
+                self._zeit(job, "finalisierung_s", time.monotonic() - fin_started)
+                job["codex"]["calls"] += 1
+                job["codex"]["tokens"] += fin.get("codex_tokens") or 0
+                job["codex"]["duration_s"] += fin.get("duration_s") or 0
+                self._audit("codex_finalize", job, "answer" if fin["available"] else "unavailable",
+                            {"attempt": attempt, "error": fin["error"][:300]})
+                if not fin["available"]:
+                    problem = f"Codex-Finalisierung nicht verfuegbar: {fin['error']}"
+                    self._event(job, "FINALISIERUNG_FEHLT", "Codex-Finalisierung nicht verfuegbar", fin["error"])
+                    break
+                r = fin["result"]
             if r["nicht_behebbar"]:
                 problem = "Codex haelt die Befunde fuer nicht behebbar: " + r["begruendung"]
                 self._event(job, "NICHT_BEHEBBAR", "Codex: Befunde nicht behebbar", r["begruendung"])
@@ -1266,7 +1347,7 @@ class Pipeline:
                         job["tests_source"] = tests
                         job["rounds"] += 1
                         job["finalization"] = {
-                            "durch": "Codex", "versuche": attempt, "duration_s": fin["duration_s"],
+                            "durch": durch, "versuche": attempt, "duration_s": fin["duration_s"],
                             "aenderungen": r["aenderungen"], "begruendung": r["begruendung"],
                             "dokumentation_md": r["dokumentation_md"],
                             "eingabeformat": r["eingabeformat"], "ausgabeformat": r["ausgabeformat"],
@@ -1274,21 +1355,24 @@ class Pipeline:
                             "tests_anzahl_vorher": n_before,
                             "tests_anzahl_nachher": len(report["tests"]),
                         }
-                        self._set_code(job, code, "Codex-Finalisierung: " + "; ".join(r["aenderungen"])[:400])
-                        self._event(job, "FINALISIERT", "Codex-Finalisierung besteht alle Sandbox-Tests"
+                        self._set_code(job, code, f"{was}: " + "; ".join(r["aenderungen"])[:400])
+                        self._event(job, "FINALISIERT", f"{was} besteht alle Sandbox-Tests"
                                     + (" und den Abnahme-Benchmark" if bench_source else ""),
                                     f"{report['passed']} von {len(report['tests'])} Tests "
                                     f"(vorher {n_before}) · Aenderungen:\n- " + "\n- ".join(r["aenderungen"]))
                         self._demo(job, spec, code)
                         self._version_and_register(job, spec, code, tests)
                         return True
-            problem = f"Codex-Finalisierung besteht die unveraenderlichen Pruefungen nicht: {feedback}"
+            problem = f"{was} besteht die unveraenderlichen Pruefungen nicht: {feedback}"
             self._event(job, "FINALISIERUNG_ABGELEHNT",
-                        f"Codex-Finalisierung abgelehnt (Versuch {attempt})", feedback[:1500])
+                        f"{was} abgelehnt (Versuch {attempt})", feedback[:1500])
         # restore the model's own verified state; nothing of a rejected finalisation is kept
         job["tests_source"] = tests_before
         job["benchmark"] = bench_before
         self._write_artifacts(job)
+        if durch != "Codex":     # nichts uebernommen; die regulaere Codex-Finalisierung folgt
+            self._event(job, "MODELLKORREKTUR_GESCHEITERT", "Modellkorrektur nicht uebernommen", problem[:1500])
+            return False
         self._finish(job, "review_failed",
                      "Die Pruefung des Modellergebnisses wurde nicht bestanden und die Finalisierung "
                      f"gelang nicht. {problem} Die Faehigkeit bleibt Entwurf und wird Mission Control "
@@ -1304,8 +1388,12 @@ class Pipeline:
         shadow, _ = is_shadow_mode_enabled()
         job["approval"] = {"state": "wartet", "verified": False, "detail":
                            "Wartet auf Ed25519-Signatur von Mission Control."}
-        how = ("vom Modell eigenstaendig entwickelt" if job["origin"] == "modell_eigenstaendig"
-               else "vom Modell entwickelt und durch Codex finalisiert")
+        how = {"modell_eigenstaendig": "vom Modell eigenstaendig entwickelt",
+               "modell_nach_befund_korrigiert": "vom Modell entwickelt und nach Pruefbefunden selbst korrigiert",
+               }.get(job["origin"], "vom Modell entwickelt und durch Codex finalisiert")
+        bereit, fehlend = self.freigabe_bereit()
+        if not bereit:
+            job["approval"]["detail"] += " Freigabe derzeit nicht moeglich: " + "; ".join(fehlend)
         self._finish(job, "awaiting_approval",
                      f"Entwicklung, Sandbox-Tests und unabhaengige Pruefung abgeschlossen ({how}). "
                      "Status PENDING_REVIEW. Nur Mission Control kann freigeben."
@@ -1314,7 +1402,8 @@ class Pipeline:
 
     def statistics(self) -> dict:
         """Separate record: developed by the model alone vs. only through Codex finalisation."""
-        out = {"modell_eigenstaendig": [], "codex_finalisiert": [], "nicht_erfolgreich": 0,
+        out = {"modell_eigenstaendig": [], "modell_nach_befund_korrigiert": [], "codex_finalisiert": [],
+               "nicht_erfolgreich": 0,
                "technisches_limit": 0, "blockiert_oder_abgedeckt": 0, "in_arbeit": 0}
         for j in self.jobs.list():
             if j["status"] in ("awaiting_approval", "approved") and not j.get("origin"):
@@ -1371,6 +1460,25 @@ class Pipeline:
                 "error": sb.get("error") or result.get("error"),
                 "sandbox": {k: sb[k] for k in ("sandbox", "network", "returncode", "duration_s")},
                 "hinweis": "Probelauf in der DEV-Sandbox, keine produktive Ausfuehrung."}
+
+    def freigabe_bereit(self) -> tuple:
+        """
+        Vorabpruefung der Freigabevoraussetzungen: (bereit, [fehlende Voraussetzungen]).
+        Prueft nur, ob eine spaetere Freigabe durch Mission Control technisch moeglich WAERE - die
+        Signaturpruefung selbst bleibt unveraendert und fail closed.
+        """
+        fehlend = []
+        if self.mc_public_key() is None:
+            fehlend.append("oeffentlicher Ed25519-Schluessel von Mission Control nicht hinterlegt "
+                           "(HERMES_MC_PUBLIC_KEY oder HERMES_MC_PUBLIC_KEY_FILE)")
+        enabled, ks = is_capability_expansion_enabled()
+        if not enabled:
+            fehlend.append(f"Kill Switch aktiv: {ks}")
+        if not self.reviewer.available():
+            fehlend.append("unabhaengige Codex-Pruefung nicht verfuegbar")
+        if not self.sandbox.available():
+            fehlend.append("Sandbox nicht verfuegbar")
+        return not fehlend, fehlend
 
     @staticmethod
     def mc_public_key() -> Optional[bytes]:
