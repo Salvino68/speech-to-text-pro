@@ -16,6 +16,7 @@ einen separaten Entwicklungsadapter; keine Schluessel ausgeben, kopieren oder ue
 """
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -41,13 +42,18 @@ def _key() -> str:
         raw = KEY_FILE.read_text(encoding="utf-8").strip()
     except OSError as exc:
         raise LLMUnavailable(f"Schluesseldatei nicht lesbar ({type(exc).__name__})") from None
-    for line in raw.splitlines():            # erlaubt: nur der Schluessel, oder NAME=Schluessel
+    for line in raw.splitlines():            # erlaubt: nur der Schluessel, NAME=Schluessel oder export NAME=Schluessel
         line = line.strip()
-        if line and not line.startswith("#"):
-            value = line.split("=", 1)[1] if "=" in line.split()[0] and line.split("=", 1)[0].isidentifier() else line
-            value = value.strip().strip("'\"")
-            if value:
-                return value
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        # Nur eine echte Zuweisung (GROSSBUCHSTABEN_NAME=...) wird zerlegt. Ein Schluessel, der selbst "=" enthaelt
+        # (Base64-Auffuellung), bleibt unangetastet.
+        m = re.fullmatch(r"([A-Z][A-Z0-9_]*)=(.+)", line)
+        value = (m.group(2) if m and "_" in m.group(1) else line).strip().strip("'\"")
+        if value:
+            return value
     raise LLMUnavailable("Schluesseldatei ist leer")
 
 

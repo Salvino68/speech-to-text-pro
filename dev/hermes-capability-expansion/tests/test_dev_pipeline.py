@@ -928,6 +928,11 @@ def test_bedrock_dev_adapter_never_leaks_the_key_and_uses_fixed_region(tmp_path,
     monkeypatch.setattr(bc, "MODEL_IDS", ("eu.amazon.ergo-1.0",))
     bad = bc.BedrockErgoClient().status()
     assert not bad["available"] and secret not in bad["reason"] and "[SCHLUESSEL]" in bad["reason"]
+    # Schluesselformate: nackt, mit Base64-Auffuellung ("="), als Zuweisung, mit export
+    for inhalt, erwartet in (("abcDEF123==\n", "abcDEF123=="), ("ABSKabc=\n", "ABSKabc="), ("export AWS_BEARER_TOKEN_BEDROCK='x=y=='\n", "x=y=="),
+                             ("# Kommentar\nAWS_BEARER_TOKEN_BEDROCK=tok123\n", "tok123")):
+        keyfile.write_text(inhalt); keyfile.chmod(0o600)
+        assert bc._key() == erwartet, inhalt
     # fuer andere lesbare Schluesseldatei: Aufruf verweigert
     keyfile.chmod(0o644)
     assert "lesbar" in bc.BedrockErgoClient().status()["reason"]
