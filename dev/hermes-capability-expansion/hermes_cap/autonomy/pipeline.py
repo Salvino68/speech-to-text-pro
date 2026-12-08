@@ -45,6 +45,7 @@ from typing import Optional
 from hermes_cap.approval.gate import ApprovalGate
 from hermes_cap.audit.log import AuditLog
 from hermes_cap.autonomy.codecheck import ALLOWED_IMPORTS, check_code
+from hermes_cap.autonomy import codex_review as _codex_review_module
 from hermes_cap.autonomy.codex_review import CodexReviewer
 from hermes_cap.autonomy.sandbox_exec import (
     SANDBOX_LIMITS, SANDBOX_POLICY, SandboxExecutor,
@@ -337,7 +338,7 @@ class Pipeline:
     def __init__(self, data_dir, llm: Optional[LLMClient] = None,
                  sandbox: Optional[SandboxExecutor] = None,
                  reviewer: Optional[CodexReviewer] = None,
-                 source_root: Optional[Path] = None):
+                 source_root: Optional[Path] = None, parallel: Optional[int] = None):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.caps_dir = self.data_dir / "capabilities"
@@ -353,9 +354,21 @@ class Pipeline:
         self.sandbox = sandbox or SandboxExecutor()
         self.reviewer = reviewer or CodexReviewer()
         self.source_root = Path(source_root) if source_root else Path(__file__).resolve().parents[2]
-        self._worker_lock = threading.Lock()
+        # Durchlaufzeit: voneinander unabhaengige Auftraege blockieren sich nicht. `parallel` Auftraege laufen
+        # gleichzeitig (Vorgabe 1 = wie bisher; fuer Cloud-Modelle sinnvoll hoeher). Den Zugriff auf das lokale
+        # Modell reiht ohnehin der Koordinator von Mission Control ein; die Sandbox hat ihre eigene Obergrenze.
+        try:
+            env_parallel = int(os.environ.get("HERMES_CAP_PARALLEL", "1"))
+        except ValueError:
+            env_parallel = 1
+        self.parallel = max(1, min(8, parallel if parallel is not None else env_parallel))
+        self._slots = threading.BoundedSemaphore(self.parallel)
+        self._job_lock = threading.RLock()      # ein Auftrag kann zwei Modellanfragen gleichzeitig stellen
+        self._git_lock = threading.Lock()
         self._approve_lock = threading.Lock()
         self._audit_lock = threading.Lock()
+        self.review_cache = self.data_dir / "review_cache"
+        self.review_cache.mkdir(exist_ok=True)
 
     # ── small helpers ────────────────────────────────────────────────────────
 
@@ -370,8 +383,39 @@ class Pipeline:
                                          self.mc_public_key())
 
     def _event(self, job: dict, type_: str, title: str, detail: str = "") -> None:
-        job["events"].append({"time": _now(), "type": type_, "title": title, "detail": detail})
-        self.jobs.save(job)
+        with self._job_lock:
+            job["events"].append({"time": _now(), "type": type_, "title": title, "detail": detail})
+            self.jobs.save(job)
+
+    # ── Zeiterfassung: Rechenzeit, Wartezeit, Sandbox, Pruefung und Finalisierung getrennt ──────────
+    ZEITEN = ("warteschlange_s", "modell_rechenzeit_s", "modell_wartezeit_s", "sandbox_s",
+              "pruefung_s", "finalisierung_s")
+
+    def _zeit(self, job: dict, kategorie: str, sekunden: float) -> None:
+        with self._job_lock:
+            z = job.setdefault("zeiten", {})
+            z[kategorie] = round(z.get(kategorie, 0.0) + max(0.0, float(sekunden)), 2)
+
+    def _sandbox(self, job: dict, method: str, *args):
+        started = time.monotonic()
+        try:
+            return getattr(self.sandbox, method)(*args)
+        finally:
+            self._zeit(job, "sandbox_s", time.monotonic() - started)
+
+    def _zeiten_abschliessen(self, job: dict) -> None:
+        """Gesamtzeit seit Auftragserteilung; was keiner Kategorie zugeordnet ist, steht als 'uebrig_s' da."""
+        with self._job_lock:
+            z = job.setdefault("zeiten", {})
+            try:
+                created = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00"))
+                total = (datetime.now(timezone.utc) - created).total_seconds()
+            except (ValueError, KeyError, TypeError):
+                total = sum(z.get(k, 0) for k in self.ZEITEN)
+            z["gesamt_s"] = round(max(0.0, total), 2)
+            z["uebrig_s"] = round(max(0.0, total - sum(z.get(k, 0) for k in self.ZEITEN)), 2)
+            for k in self.ZEITEN:
+                z.setdefault(k, 0.0)
 
     def _stage(self, job: dict, stage: str) -> None:
         self._check_killswitch()          # before every model call, sandbox run and transition
@@ -398,16 +442,23 @@ class Pipeline:
     def _ask(self, job: dict, purpose: str, title: str, system: str, user: str, **kw):
         self._check_killswitch()
         self._stage(job, f"Modell arbeitet: {title}")
+        started = time.monotonic()
         try:
             res = self.llm.chat(system, user, purpose=purpose, **kw)
         except LLMUnavailable as exc:
+            self._zeit(job, "modell_wartezeit_s", time.monotonic() - started)
             raise Blocked(f"KI-Modell nicht verfuegbar: {exc}") from exc
+        wall = time.monotonic() - started
+        # Rechenzeit meldet das Modell selbst; der Rest der Wanduhrzeit ist Warten (Einreihen, Vorrang fuer JARVIS, Laden).
+        self._zeit(job, "modell_rechenzeit_s", min(wall, res.duration_s or 0))
+        self._zeit(job, "modell_wartezeit_s", wall - min(wall, res.duration_s or 0))
         call = {"purpose": purpose, "title": title, **res.evidence()}
-        job["model"]["name"] = res.model
-        job["model"]["calls"].append(call)
-        job["truncated_calls"] += int(res.truncated)
-        job["model"]["completion_tokens"] += res.completion_tokens
-        job["model"]["prompt_tokens"] += res.prompt_tokens
+        with self._job_lock:
+            job["model"]["name"] = res.model
+            job["model"]["calls"].append(call)
+            job["truncated_calls"] += int(res.truncated)
+            job["model"]["completion_tokens"] += res.completion_tokens
+            job["model"]["prompt_tokens"] += res.prompt_tokens
         self._event(job, "MODELL", f"Modellantwort: {title}",
                     f"{res.model} · {res.prompt_tokens} Eingabe-Token · {res.completion_tokens} "
                     f"erzeugte Token · {res.duration_s:.1f} s"
@@ -438,7 +489,8 @@ class Pipeline:
             "last_failure": "", "spec_history": [],
             "truncated_calls": 0, "failure_kind": None,
             "review": None, "reviews": [], "model_result": None, "finalization": None,
-            "origin": None, "codex": {"calls": 0, "tokens": 0, "duration_s": 0}, "manifest": None, "manifest_hash": None,
+            "origin": None, "codex": {"calls": 0, "tokens": 0, "duration_s": 0, "wiederverwendet": 0},
+            "manifest": None, "manifest_hash": None, "zeiten": {},
             "artifacts": None,
             "approval": {"state": "keine", "verified": False, "detail":
                          "Noch nicht zur Freigabe vorgelegt."},
@@ -455,9 +507,11 @@ class Pipeline:
         return job
 
     def run(self, job_id: str) -> dict:
-        """Run one job to its end state. Jobs are processed one at a time."""
+        """Run one job to its end state. Up to `self.parallel` independent jobs run at the same time."""
         job = self.jobs.get(job_id)
-        with self._worker_lock:
+        waited = time.monotonic()
+        with self._slots:
+            self._zeit(job, "warteschlange_s", time.monotonic() - waited)
             job["status"] = "running"
             self._event(job, "START", "Auftrag angenommen", job["description"])
             self._audit("job_started", job, "started", {"description": job["description"][:500]})
@@ -480,6 +534,7 @@ class Pipeline:
         return job
 
     def _finish(self, job: dict, status: str, reason: str) -> None:
+        self._zeiten_abschliessen(job)
         job["status"] = status
         job["status_reason"] = reason
         job["stage"] = {"blocked": "Blockiert", "failed": "Fehlgeschlagen",
@@ -535,8 +590,7 @@ class Pipeline:
         spec = self._analyse(job, requirement)
         while True:
             try:
-                code = self._write_code(job, requirement, spec)
-                tests = self._write_tests(job, requirement, spec)
+                code, tests = self._write_code_and_tests(job, requirement, spec)
                 code, tests = self._verify_loop(job, requirement, spec, code, tests, bench_source)
                 break
             except TechnicalLimit:
@@ -548,6 +602,30 @@ class Pipeline:
         self._demo(job, spec, code)
         self._version_and_register(job, spec, code, tests)
         self._review(job, requirement, spec, bench_source)
+
+    def _write_code_and_tests(self, job: dict, requirement: str, spec: dict) -> tuple:
+        """Code und Tests entstehen unabhaengig voneinander aus demselben Entwurf (die Tests kennen den Code
+        nicht). Bei parallel > 1 laufen beide Modellanfragen gleichzeitig; das Ergebnis ist dasselbe."""
+        if self.parallel <= 1:
+            return self._write_code(job, requirement, spec), self._write_tests(job, requirement, spec)
+        out, err = {}, {}
+
+        def work(name, fn):
+            try:
+                out[name] = fn(job, requirement, spec)
+            except BaseException as exc:  # noqa: BLE001 - wird im Hauptfaden erneut ausgeloest
+                err[name] = exc
+
+        threads = [threading.Thread(target=work, args=("code", self._write_code), daemon=True),
+                   threading.Thread(target=work, args=("tests", self._write_tests), daemon=True)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for name in ("code", "tests"):         # derselbe Vorrang wie im Nacheinander: erst der Code-Fehler
+            if name in err:
+                raise err[name]
+        return out["code"], out["tests"]
 
     def _existing_capabilities(self) -> list:
         return [{"id": c.id, "version": c.version, "status": c.status.value,
@@ -741,7 +819,7 @@ class Pipeline:
         report, vacuous = {}, []
         for stub in ("stub_empty", "stub_error"):
             self._stage(job, f"Sandbox: Tests gegen Leerimplementierung {stub}")
-            sb = self.sandbox.run_tests("def run(input_text, params):\n    return {}\n", tests, stub)
+            sb = self._sandbox(job, "run_tests", "def run(input_text, params):\n    return {}\n", tests, stub)
             results = (sb.get("result") or {}).get("tests")
             if results is None or sb.get("returncode") != 0:
                 return False, report, ("Testdatei laesst sich in der Sandbox nicht laden: "
@@ -800,7 +878,7 @@ class Pipeline:
     def _run_tests(self, job: dict, code: str, tests: str) -> tuple:
         """Returns (all_passed, report, feedback)."""
         self._stage(job, "Sandbox: Tests laufen")
-        sb = self.sandbox.run_tests(code, tests)
+        sb = self._sandbox(job, "run_tests", code, tests)
         result = sb.get("result") or {}
         report = {"sandbox": {k: sb[k] for k in ("sandbox", "network", "returncode", "duration_s")},
                   "tests": result.get("tests"), "error": sb.get("error") or result.get("error")}
@@ -821,7 +899,7 @@ class Pipeline:
 
     def _run_benchmark(self, job: dict, code: str, bench_source: str) -> tuple:
         self._stage(job, "Sandbox: unabhaengiger Abnahme-Benchmark laeuft")
-        sb = self.sandbox.run_benchmark(code, "bench_" + job["acceptance"], bench_source)
+        sb = self._sandbox(job, "run_benchmark", code, "bench_" + job["acceptance"], bench_source)
         result = sb.get("result") or {}
         bench = result.get("benchmark")
         if bench is None:
@@ -927,7 +1005,7 @@ class Pipeline:
     def _demo(self, job: dict, spec: dict, code: str) -> None:
         self._stage(job, "Sandbox: Probelauf mit Beispieldaten")
         params = spec.get("beispiel_parameter") if isinstance(spec.get("beispiel_parameter"), dict) else {}
-        sb = self.sandbox.run_capability(code, spec["beispiel_eingabe"], params)
+        sb = self._sandbox(job, "run_capability", code, spec["beispiel_eingabe"], params)
         result = sb.get("result") or {}
         job["demo"] = {"input": spec["beispiel_eingabe"], "params": params,
                        "ok": bool(result.get("ok")), "output": result.get("output"),
@@ -972,6 +1050,7 @@ class Pipeline:
             return None
         base = [git, "-C", str(self.caps_dir), "-c", "user.name=HERMES Capability Center",
                 "-c", "user.email=hermes-capability-center@localhost", "-c", "commit.gpgsign=false"]
+        self._git_lock.acquire()               # parallele Auftraege teilen sich ein Repository
         try:
             if not (self.caps_dir / ".git").exists():
                 subprocess.run(base + ["init", "-q"], check=True, capture_output=True, timeout=20)
@@ -985,6 +1064,8 @@ class Pipeline:
             self._event(job, "VERSIONIERUNG_FEHLER", "Git-Versionierung fehlgeschlagen",
                         f"{type(exc).__name__}: {exc}")
             return None
+        finally:
+            self._git_lock.release()
 
     def _version_and_register(self, job: dict, spec: dict, code: str, tests: str) -> None:
         self._stage(job, "Versionieren und registrieren")
@@ -1036,12 +1117,43 @@ class Pipeline:
     def _codex_review(self, job: dict, requirement: str, spec: dict, label: str) -> dict:
         """One independent review. Unavailable review -> Blocked (never counts as passed)."""
         self._stage(job, f"{label} durch Codex laeuft")
-        review = self.reviewer.review(requirement, spec, job["code"], job["tests_source"],
-                                      self._reports(job))
+        # Eine bereits bestandene oder gescheiterte Pruefung GENAU dieses Materials (Anforderung, Entwurf, Code, Tests,
+        # Pruefanweisung) wird nicht wiederholt - z. B. nach einem Neustart des Dienstes. Jede Aenderung am Material
+        # oder an der Pruefanweisung ergibt einen anderen Schluessel und damit eine neue Pruefung.
+        key = hashlib.sha256(json.dumps(
+            [getattr(_codex_review_module, "_PROMPT", ""), requirement, spec, job["code"], job["tests_source"],
+             (job.get("benchmark") or {}).get("passed"), (job.get("test_report") or {}).get("passed"),
+             bool(job.get("finalization"))], ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+        cached = self.review_cache / (key + ".json")
+        review = None
+        if cached.exists():
+            try:
+                review = json.loads(cached.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                review = None
+        if isinstance(review, dict) and review.get("available") and isinstance(review.get("verdict"), dict):
+            review = dict(review, wiederverwendet_von=review.get("time"), duration_s=0, codex_tokens=0)
+            job["codex"]["wiederverwendet"] = job["codex"].get("wiederverwendet", 0) + 1
+            self._event(job, "PRUEFUNG_WIEDERVERWENDET", f"{label}: gueltiges Urteil wiederverwendet",
+                        f"Dasselbe Material wurde am {review['wiederverwendet_von']} bereits geprueft "
+                        "(gleiche Anforderung, gleicher Code, gleiche Tests, gleiche Pruefanweisung).")
+        else:
+            started = time.monotonic()
+            review = self.reviewer.review(requirement, spec, job["code"], job["tests_source"],
+                                          self._reports(job))
+            self._zeit(job, "pruefung_s", time.monotonic() - started)
+            job["codex"]["calls"] += 1
+            if review.get("available"):
+                try:
+                    tmp = cached.with_suffix(".tmp%d" % threading.get_ident())
+                    tmp.write_text(json.dumps(dict(review, time=_now()), ensure_ascii=False, default=str),
+                                   encoding="utf-8")
+                    os.replace(tmp, cached)
+                except OSError:
+                    pass
         review["code_sha256"] = job["code_sha256"]
         review["time"] = _now()
         review["label"] = label
-        job["codex"]["calls"] += 1
         job["codex"]["tokens"] += review.get("codex_tokens") or 0
         job["codex"]["duration_s"] += review.get("duration_s") or 0
         job["review"] = review
@@ -1114,8 +1226,10 @@ class Pipeline:
         feedback, problem = "", ""
         for attempt in range(1, MAX_FINALIZE_ATTEMPTS + 1):
             self._stage(job, f"Codex-Finalisierung (Versuch {attempt})")
+            fin_started = time.monotonic()
             fin = self.reviewer.finalize(requirement, spec, code_before, tests_before, verdict,
                                          self._reports(job), feedback)
+            self._zeit(job, "finalisierung_s", time.monotonic() - fin_started)
             job["codex"]["calls"] += 1
             job["codex"]["tokens"] += fin.get("codex_tokens") or 0
             job["codex"]["duration_s"] += fin.get("duration_s") or 0

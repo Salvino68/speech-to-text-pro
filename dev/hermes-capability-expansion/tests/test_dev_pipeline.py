@@ -793,3 +793,95 @@ def test_finalize_prompt_forbids_unrequested_rules_and_benchmark_discloses_toler
     assert "Kleinste ausreichende Aenderung" in cr._FINALIZE_PROMPT and "GEGENPROBE" in cr._FINALIZE_PROMPT
     out = subscriptions.evaluate(lambda text, params: {"subscriptions": [], "total_yearly_cost": 0})
     assert "6 Prozent" in out["toleranzen"] and out["passed"] is False
+
+
+# ── Durchlaufzeit: getrennte Zeiterfassung, parallele Auftraege, Wiederverwendung gueltiger Pruefungen ──────────
+
+class SlowLLM(FakeLLM):
+    """Jede Modellanfrage dauert `delay` Sekunden Wanduhrzeit, meldet aber nur 0.1 s Rechenzeit."""
+    def __init__(self, script, delay):
+        super().__init__(script)
+        self.delay, self.active, self.peak, self._l = delay, 0, 0, __import__("threading").Lock()
+
+    def chat(self, system, user, *, purpose, **kw):
+        with self._l:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            __import__("time").sleep(self.delay)
+            with self._l:
+                return super().chat(system, user, purpose=purpose, **kw)
+        finally:
+            with self._l:
+                self.active -= 1
+
+
+def _script(n=1):
+    return {"analyse": [json.dumps(SPEC)] * n, "code": [block(GOOD)] * n, "tests": [block(TESTS)] * n}
+
+
+def test_times_are_recorded_separately(tmp_path):
+    p = Pipeline(tmp_path / "data", llm=SlowLLM(_script(), 0.3), reviewer=FakeReviewer(),
+                 source_root=ROOT)
+    job = p.run(p.new_job("Zaehle die Woerter in einem Text")["id"])
+    assert job["status"] == "awaiting_approval", job["status_reason"]
+    z = job["zeiten"]
+    assert set(Pipeline.ZEITEN) | {"gesamt_s", "uebrig_s"} <= set(z)
+    assert 0.25 <= z["modell_rechenzeit_s"] <= 0.35           # 3 Anfragen zu je 0.1 s gemeldeter Rechenzeit
+    assert z["modell_wartezeit_s"] >= 0.5                     # der Rest der Wanduhrzeit ist Warten, nicht Rechnen
+    assert z["sandbox_s"] > 0 and z["gesamt_s"] >= z["modell_rechenzeit_s"] + z["modell_wartezeit_s"] + z["sandbox_s"]
+
+
+def test_code_and_tests_are_generated_in_parallel_with_identical_result(tmp_path):
+    seq = Pipeline(tmp_path / "a", llm=SlowLLM(_script(), 0.4), reviewer=FakeReviewer(), source_root=ROOT)
+    par = Pipeline(tmp_path / "b", llm=SlowLLM(_script(), 0.4), reviewer=FakeReviewer(), source_root=ROOT, parallel=2)
+    a = seq.run(seq.new_job("Zaehle die Woerter in einem Text")["id"])
+    b = par.run(par.new_job("Zaehle die Woerter in einem Text")["id"])
+    assert a["status"] == b["status"] == "awaiting_approval"
+    assert a["code_sha256"] == b["code_sha256"] and a["tests_source"] == b["tests_source"]
+    assert seq.llm.peak == 1 and par.llm.peak == 2            # nur im parallelen Betrieb ueberlappen die Anfragen
+    assert len(b["model"]["calls"]) == 3
+
+
+def test_independent_jobs_do_not_block_each_other(tmp_path):
+    import threading, time
+    p = Pipeline(tmp_path / "data", llm=SlowLLM(_script(2), 0.5), reviewer=FakeReviewer(), source_root=ROOT, parallel=2)
+    ids = [p.new_job("Zaehle die Woerter in einem Text")["id"], p.new_job("Zaehle Woerter, zweiter Auftrag")["id"]]
+    started = time.monotonic()
+    ts = [threading.Thread(target=p.run, args=(i,)) for i in ids]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    elapsed = time.monotonic() - started
+    jobs = [p.jobs.get(i) for i in ids]
+    assert p.llm.peak >= 2                                    # die Auftraege liefen wirklich gleichzeitig
+    assert all(j["status"] in ("awaiting_approval", "covered", "failed") for j in jobs)
+    assert max(j["zeiten"]["warteschlange_s"] for j in jobs) < 0.3, [j["zeiten"] for j in jobs]
+
+
+def test_failure_in_parallel_generation_is_reported_like_sequential(tmp_path):
+    script = {"analyse": [json.dumps(SPEC)], "code": [], "tests": [block(TESTS)]}
+    p = Pipeline(tmp_path / "data", llm=FakeLLM(script), reviewer=FakeReviewer(), source_root=ROOT, parallel=2)
+    job = p.run(p.new_job("Zaehle die Woerter in einem Text")["id"])
+    assert job["status"] == "blocked" and "kein Skript fuer code" in job["status_reason"]
+
+
+def test_valid_review_is_reused_for_identical_material_only(tmp_path):
+    rv = FakeReviewer()
+    p = Pipeline(tmp_path / "data", llm=FakeLLM(_script(2)), reviewer=rv, source_root=ROOT)
+    first = p.run(p.new_job("Zaehle die Woerter in einem Text")["id"])
+    assert first["status"] == "awaiting_approval" and rv.n == 1 and first["codex"]["wiederverwendet"] == 0
+    # dasselbe Material noch einmal pruefen (z. B. nach einem Neustart): kein zweiter Aufruf des Pruefers
+    again = p._codex_review(first, first.get("requirement_full") or first["description"], first["spec"], "Wiederholung")
+    assert rv.n == 1 and again["passed"] and again.get("wiederverwendet_von")
+    assert any(e["type"] == "PRUEFUNG_WIEDERVERWENDET" for e in first["events"])
+    # geaenderter Code = anderes Material = neue Pruefung
+    first["code"] = first["code"] + "\n# geaendert\n"
+    p._codex_review(first, first["description"], first["spec"], "Nach Aenderung")
+    assert rv.n == 2
+
+
+def test_unavailable_review_is_never_cached(tmp_path):
+    rv = FakeReviewer(available=False)
+    p = Pipeline(tmp_path / "data", llm=FakeLLM(_script()), reviewer=rv, source_root=ROOT)
+    job = p.run(p.new_job("Zaehle die Woerter in einem Text")["id"])
+    assert job["status"] == "blocked" and not list(p.review_cache.glob("*.json"))
