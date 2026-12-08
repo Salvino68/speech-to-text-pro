@@ -993,3 +993,23 @@ def test_import_of_a_verified_result_keeps_code_manifest_and_state(tmp_path, mon
     (tmp_path / "quelle" / "data" / "capabilities" / job["cap_id"] / job["version"] / "capability.py").write_text("x = 1\n")
     with pytest.raises(SystemExit):                                       # veraenderter Code: Integritaetsfehler
         uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel2" / "data")
+
+
+@needs_bwrap
+def test_import_failure_rolls_back_everything_and_can_be_repeated(tmp_path, monkeypatch):
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    import capability_uebernehmen as cu
+    src = make(tmp_path / "quelle", HAPPY)
+    job = run(src)
+    Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer())
+    orig = cu.AuditLog.append
+    monkeypatch.setattr(cu.AuditLog, "append", lambda *a, **k: (_ for _ in ()).throw(OSError("Platte voll")))
+    with pytest.raises(OSError):
+        cu.uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel" / "data")
+    z = Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer())
+    assert z.jobs.get(job["id"]) is None and z.store.list_all() == []
+    assert not (tmp_path / "ziel" / "data" / "capabilities" / job["cap_id"]).exists() or not any((tmp_path / "ziel" / "data" / "capabilities" / job["cap_id"]).iterdir())
+    monkeypatch.setattr(cu.AuditLog, "append", orig)
+    cu.uebernehmen(tmp_path / "quelle" / "data", job["id"], tmp_path / "ziel" / "data")      # nach dem Rollback ist die Uebernahme wiederholbar
+    assert Pipeline(tmp_path / "ziel" / "data", llm=FakeLLM({}), reviewer=FakeReviewer()).jobs.get(job["id"])["status"] == "awaiting_approval"

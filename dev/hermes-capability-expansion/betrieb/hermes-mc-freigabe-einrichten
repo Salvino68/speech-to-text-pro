@@ -30,8 +30,14 @@ id "$U" >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$D" --s
 install -d -o "$U" -g "$U" -m 0700 "$D"
 install -d -o root -g root -m 0755 /etc/hermes
 echo "== 1/4 Schluessel"
-if [ -e "$K" ]; then echo "  privater Schluessel existiert bereits - bleibt unveraendert"
+if [ -e "$K" ] || [ -L "$K" ]; then
+  # Ein vorhandener Schluessel wird nur uebernommen, wenn er eine echte Datei im geschuetzten Verzeichnis ist, dem
+  # Systembenutzer gehoert, nur von ihm lesbar ist und fuer den Eigentuemer (andreas) NICHT lesbar ist.
+  [ ! -L "$K" ] && [ ! -L "$D" ] && [ -f "$K" ] && [ "$(stat -c '%U %a' "$K")" = "$U 400" ] && [ "$(stat -c '%U %a' "$D")" = "$U 700" ] \
+    || { echo "Vorhandener Schluessel ist kein geschuetzter Schluessel von $U (Link, Besitzer oder Rechte) - Abbruch, nichts veraendert." >&2; exit 1; }
+  echo "  privater Schluessel existiert bereits und ist geschuetzt - bleibt unveraendert"
 else runuser -u "$U" -- sh -c "umask 077 && openssl genpkey -algorithm ed25519 -out '$K' && chmod 0400 '$K'"; fi
+if runuser -u andreas -- test -r "$K" 2>/dev/null; then echo "Der Schluessel ist fuer andreas lesbar - Abbruch." >&2; exit 1; fi
 PUB=$(runuser -u "$U" -- openssl pkey -in "$K" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
 [ "${#PUB}" = 64 ] || { echo "Oeffentlicher Schluessel konnte nicht abgeleitet werden." >&2; exit 1; }
 T=$(mktemp /etc/hermes/.pub.XXXXXX); echo "$PUB" > "$T"; chmod 0644 "$T"; chown root:root "$T"; mv -f "$T" "$P"

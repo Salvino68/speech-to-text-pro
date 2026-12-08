@@ -53,23 +53,43 @@ def uebernehmen(quelle: Path, auftrag: str, ziel: Path) -> dict:
         raise SystemExit("Manifest-Hash der Quelle stimmt nicht mit dem Auftrag ueberein")
     cap.status, cap.approval = CapabilityStatus.DRAFT, None
 
-    # Ab hier wird geschrieben: erst Artefakte, dann Registry (gleiche Uebergaenge wie in der Pipeline), dann Auftrag.
-    zdir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(qdir, zdir)
-    store = CapabilityStore(str(ziel / "registry.json"), allow_activation=False)
-    store.add(cap)
-    store.update_status(cap_id, version, CapabilityStatus.PENDING_REVIEW, actor="hermes")
-    if ApprovalGate().manifest_hash(store.get(cap_id, version)) != job["manifest_hash"]:
-        raise SystemExit("Manifest-Hash im Ziel weicht ab - bitte pruefen (Registry-Eintrag wurde bereits angelegt)")
-    job["artifacts"] = {"path": str(zdir), "git_commit": (job.get("artifacts") or {}).get("git_commit")}
-    job["uebernommen_aus"] = {"verzeichnis": str(quelle), "zeit": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    tmp = ziel / "jobs" / f"{auftrag}.tmp"
-    tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, ziel / "jobs" / f"{auftrag}.json")
-    audit = AuditLog(str(ziel / "audit.jsonl"))
-    audit.append("capability_imported", cap_id, version, "hermes", "ok",
-                 {"job": auftrag, "code_sha256": job["code_sha256"], "manifest_hash": job["manifest_hash"],
-                  "quelle": str(quelle)})
+    # Ab hier wird geschrieben. Zuerst in ein Zwischenverzeichnis kopieren und die KOPIERTEN Bytes pruefen (die Quelle
+    # koennte sich zwischen Pruefung und Kopie aendern); dann Registry (gleiche Uebergaenge wie in der Pipeline), Auftrag,
+    # Audit. Scheitert ein Schritt, wird alles zurueckgenommen, was dieses Werkzeug geschrieben hat.
+    reg, audit_datei = ziel / "registry.json", ziel / "audit.jsonl"
+    alt = {f: (f.read_bytes() if f.exists() else None) for f in (reg, audit_datei)}
+    chk = audit_datei.with_name(audit_datei.name + ".checkpoint")
+    alt[chk] = chk.read_bytes() if chk.exists() else None
+    tmpdir, jobdatei = zdir.parent / (".uebernahme-" + auftrag), ziel / "jobs" / f"{auftrag}.json"
+    try:
+        zdir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(qdir, tmpdir)
+        if _sha256((tmpdir / "capability.py").read_text(encoding="utf-8")) != job["code_sha256"]:
+            raise SystemExit("Integritaetsfehler: der kopierte Code weicht von der geprueften Pruefsumme ab - nichts uebernommen")
+        store = CapabilityStore(str(reg), allow_activation=False)
+        store.add(cap)
+        store.update_status(cap_id, version, CapabilityStatus.PENDING_REVIEW, actor="hermes")
+        if ApprovalGate().manifest_hash(store.get(cap_id, version)) != job["manifest_hash"]:
+            raise SystemExit("Manifest-Hash im Ziel weicht ab - nichts uebernommen")
+        os.rename(tmpdir, zdir)
+        job["artifacts"] = {"path": str(zdir), "git_commit": (job.get("artifacts") or {}).get("git_commit")}
+        job["uebernommen_aus"] = {"verzeichnis": str(quelle), "zeit": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        tmp = jobdatei.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, jobdatei)
+        AuditLog(str(audit_datei)).append("capability_imported", cap_id, version, "hermes", "ok",
+                                          {"job": auftrag, "code_sha256": job["code_sha256"],
+                                           "manifest_hash": job["manifest_hash"], "quelle": str(quelle)})
+    except BaseException:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(zdir, ignore_errors=True)
+        jobdatei.unlink(missing_ok=True)
+        for f, inhalt in alt.items():
+            if inhalt is None:
+                f.unlink(missing_ok=True)
+            else:
+                f.write_bytes(inhalt)
+        raise
     return {"cap_id": cap_id, "version": version, "job": auftrag, "manifest_hash": job["manifest_hash"],
             "code_sha256": job["code_sha256"]}
 
